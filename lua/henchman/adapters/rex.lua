@@ -1,5 +1,5 @@
+local bookmark = require "henchman.bookmark"
 local notify = require "henchman.notify"
-local workspace = require "henchman.workspace"
 
 ---@alias HenchmanRexLaunchType 'split'|'window'
 ---@alias HenchmanRexSplitDirection 'right'|'left'|'above'|'below'
@@ -17,11 +17,13 @@ local workspace = require "henchman.workspace"
 ---@field initial_send_delay_ms integer
 ---@field session_selector string
 
+---@class HenchmanRexBlockIdentity
+---@field block_id string
+---@field server_instance_id string
+
 local M = {}
 
-local function terminal_payload(message)
-  return "\027[200~" .. message .. "\027[201~\r"
-end
+local function terminal_payload(message) return "\027[200~" .. message .. "\027[201~\r" end
 
 local function system_ok(cmd, input)
   local output = vim.fn.system(cmd, input)
@@ -34,22 +36,36 @@ local function rex_cmd(session_selector, args)
   return cmd
 end
 
-local function find_block(adapter_config, current_workspace)
+---@return HenchmanRexBlockIdentity? block Nil without an error means the block is absent.
+---@return string? error
+local function probe_block(adapter_config, id)
   local ok, output =
     system_ok(rex_cmd(adapter_config.session_selector, { "block", "list", "--json" }))
   if not ok then
     return nil, output
   end
 
-  local decoded = vim.json.decode(output)
-  for _, block in ipairs(decoded.blocks or {}) do
-    if block.label == current_workspace.title then
-      return block.block_id
+  local decoded, listing = pcall(vim.json.decode, output)
+  if not decoded or type(listing) ~= "table" or not vim.islist(listing.blocks) then
+    return nil, "invalid block listing"
+  end
+  for _, block in ipairs(listing.blocks) do
+    if block.block_id == id then
+      local whoami_ok, whoami = system_ok { "rex", "whoami", "--json" }
+      if not whoami_ok then
+        return nil, whoami
+      end
+      local parsed, info = pcall(vim.json.decode, whoami)
+      local instance = parsed and type(info) == "table" and info.instance_id
+      if type(instance) == "string" and instance ~= "" then
+        return { block_id = id, server_instance_id = instance }
+      end
+      return nil, "no Rex server instance ID"
     end
   end
 end
 
-local function launch_block(adapter_config, current_workspace, launch_opts)
+local function launch_block(adapter_config, launch_opts)
   local args
   if adapter_config.launch_type == "window" then
     args = { "run" }
@@ -58,10 +74,8 @@ local function launch_block(adapter_config, current_workspace, launch_opts)
   end
 
   vim.list_extend(args, {
-    "--label",
-    current_workspace.title,
     "-c",
-    current_workspace.cwd,
+    vim.fn.getcwd(),
     "--json",
   })
 
@@ -85,26 +99,33 @@ local function launch_block(adapter_config, current_workspace, launch_opts)
   return nil, "no block_id in response"
 end
 
-local function ensure_block(adapter_config, launch_opts)
-  launch_opts = launch_opts or {}
-  local current_workspace = workspace.current()
-  local block_id, find_error = find_block(adapter_config, current_workspace)
-  if block_id then
-    return block_id, false
+local function ensure_block(adapter_config, state, launch_opts)
+  local saved_block = state.record
+  if saved_block then
+    local current_block, err = probe_block(adapter_config, saved_block.block_id)
+    if err then
+      notify("Could not inspect Henchman Rex target: " .. err, vim.log.levels.ERROR)
+      return
+    end
+    if vim.deep_equal(current_block, saved_block) then
+      return saved_block.block_id, false
+    end
+    state.record = nil
   end
 
-  if find_error then
-    notify("Could not inspect rex blocks: " .. find_error, vim.log.levels.ERROR)
-    return nil, false
-  end
-
-  local launch_error
-  block_id, launch_error = launch_block(adapter_config, current_workspace, launch_opts)
+  local block_id, launch_err = launch_block(adapter_config, launch_opts)
   if not block_id then
-    notify("Could not open rex henchman block: " .. tostring(launch_error), vim.log.levels.ERROR)
-    return nil, false
+    notify("Could not launch Henchman in Rex: " .. launch_err, vim.log.levels.ERROR)
+    return
+  end
+  local new_block, err = probe_block(adapter_config, block_id)
+  if not new_block then
+    notify("Could not verify new Rex target: " .. (err or block_id), vim.log.levels.ERROR)
+    return
   end
 
+  state.record = new_block
+  bookmark.save(state.path, vim.json.encode(new_block))
   return block_id, true
 end
 
@@ -112,9 +133,9 @@ local function focus_block(adapter_config, block_id)
   return system_ok(rex_cmd(adapter_config.session_selector, { "block", "focus", block_id }))
 end
 
-local function open(adapter_config, open_opts)
+local function open(adapter_config, state, open_opts)
   open_opts = open_opts or {}
-  local block_id = ensure_block(adapter_config, open_opts)
+  local block_id = ensure_block(adapter_config, state, open_opts)
   if not block_id then
     return
   end
@@ -127,15 +148,19 @@ local function open(adapter_config, open_opts)
   end
 end
 
-local function send(adapter_config, message, send_opts)
+local function send(adapter_config, state, message, send_opts)
   send_opts = send_opts or {}
   local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
-  local block_id, opened = ensure_block(adapter_config, launch_opts)
+  local block_id, opened = ensure_block(adapter_config, state, launch_opts)
   if not block_id then
     return
   end
 
+  local record = state.record
   local function send_payload()
+    if state.record ~= record then
+      return
+    end
     local sent, output = system_ok(
       rex_cmd(adapter_config.session_selector, { "send", "-b", block_id }),
       terminal_payload(message)
@@ -165,7 +190,7 @@ end
 local function normalize_adapter_config(adapter_opts)
   adapter_opts = adapter_opts or {}
   if not adapter_opts.command then
-    error("Missing rex adapter command")
+    error "Missing rex adapter command"
   end
 
   -- Rex can resolve the current session from its pane ID, even after a tab moves.
@@ -187,7 +212,7 @@ local function normalize_adapter_config(adapter_opts)
   end
 
   if adapter_opts.split_direction and adapter_config.launch_type ~= "split" then
-    error("rex split_direction is only valid when launch_type is 'split'")
+    error "rex split_direction is only valid when launch_type is 'split'"
   end
 
   local valid_directions = { right = true, left = true, above = true, below = true }
@@ -198,14 +223,36 @@ local function normalize_adapter_config(adapter_opts)
   return adapter_config
 end
 
+---@param path string
+---@return HenchmanRexBlockIdentity? block
+local function load_bookmark(path)
+  local data = bookmark.load(path)
+  if not data then
+    return
+  end
+
+  local ok, record = pcall(vim.json.decode, data)
+  if
+    ok
+    and type(record) == "table"
+    and type(record.block_id) == "string"
+    and type(record.server_instance_id) == "string"
+  then
+    return record
+  end
+  notify("Ignoring invalid Rex bookmark: " .. path, vim.log.levels.WARN)
+end
+
 ---@param adapter_opts HenchmanRexAdapterOpts
 ---@return HenchmanAdapter
 function M.new(adapter_opts)
   local adapter_config = normalize_adapter_config(adapter_opts)
+  local path = bookmark.path("Rex", adapter_config.command)
+  local state = { path = path, record = load_bookmark(path) }
 
   return {
-    open = function(open_opts) return open(adapter_config, open_opts) end,
-    send = function(message, send_opts) return send(adapter_config, message, send_opts) end,
+    open = function(open_opts) return open(adapter_config, state, open_opts) end,
+    send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
   }
 end
 

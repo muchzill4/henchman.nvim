@@ -1,5 +1,4 @@
 local notify = require "henchman.notify"
-local workspace = require "henchman.workspace"
 
 ---@class HenchmanNeovimAdapterOpts
 ---@field command string[]
@@ -21,62 +20,32 @@ local function command_string(command)
   return table.concat(parts, " ")
 end
 
-local function valid_terminal(bufnr)
-  return bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].terminal_job_id ~= nil
+local function terminal_job(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].buftype ~= "terminal" then
+    return
+  end
+
+  local job = vim.bo[bufnr].channel
+  if job > 0 and vim.fn.jobwait({ job }, 0)[1] == -1 then
+    return job
+  end
 end
 
-local function mark_henchman_terminal(bufnr, current_workspace)
-  vim.b[bufnr].henchman_terminal = true
-  vim.b[bufnr].henchman_workspace_id = current_workspace.id
-  vim.b[bufnr].henchman_workspace_cwd = current_workspace.cwd
-end
+local function ensure_terminal(adapter_config, state)
+  local target = state.target
+  if target and terminal_job(target) then
+    return target, false
+  end
 
-local function open_terminal(adapter_config, current_workspace)
   vim.cmd "botright vertical split"
   vim.cmd.terminal(command_string(adapter_config.command))
   local bufnr = vim.api.nvim_get_current_buf()
-  mark_henchman_terminal(bufnr, current_workspace)
-  return bufnr
-end
-
-local function terminal_name_matches_command(bufnr, command)
-  local name = vim.api.nvim_buf_get_name(bufnr)
-  if not name:match "term://" then
-    return false
+  if not terminal_job(bufnr) then
+    notify("Could not open Neovim henchman terminal", vim.log.levels.ERROR)
+    return
   end
-
-  local terminal_command = name:match ":([^:]*)$"
-  if not terminal_command then
-    return false
-  end
-
-  return vim.trim(terminal_command) == command_string(command)
-end
-
-local function find_henchman_terminal(adapter_config, current_workspace)
-  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if
-      valid_terminal(bufnr)
-      and vim.b[bufnr].henchman_terminal
-      and vim.b[bufnr].henchman_workspace_id == current_workspace.id
-      and vim.b[bufnr].henchman_workspace_cwd == current_workspace.cwd
-      and terminal_name_matches_command(bufnr, adapter_config.command)
-    then
-      return bufnr
-    end
-  end
-end
-
-local function ensure_terminal(adapter_config, current_workspace)
-  local bufnr = find_henchman_terminal(adapter_config, current_workspace)
-  if bufnr then
-    return bufnr, false
-  end
-
-  bufnr = open_terminal(adapter_config, current_workspace)
-  if valid_terminal(bufnr) then
-    return bufnr, true
-  end
+  state.target = bufnr
+  return bufnr, true
 end
 
 local function focus_terminal(bufnr)
@@ -96,13 +65,11 @@ local function focus_terminal(bufnr)
   vim.cmd "startinsert"
 end
 
-function M.open(adapter_config, open_opts)
+local function open(adapter_config, state, open_opts)
   open_opts = open_opts or {}
   local previous_win = vim.api.nvim_get_current_win()
-  local current_workspace = workspace.current()
-  local bufnr, opened = ensure_terminal(adapter_config, current_workspace)
+  local bufnr, opened = ensure_terminal(adapter_config, state)
   if not bufnr then
-    notify("Could not open Neovim henchman terminal", vim.log.levels.ERROR)
     return
   end
 
@@ -116,13 +83,11 @@ function M.open(adapter_config, open_opts)
   end
 end
 
-function M.send(adapter_config, message, send_opts)
+local function send(adapter_config, state, message, send_opts)
   send_opts = send_opts or {}
   local previous_win = vim.api.nvim_get_current_win()
-  local current_workspace = workspace.current()
-  local bufnr, opened = ensure_terminal(adapter_config, current_workspace)
+  local bufnr, opened = ensure_terminal(adapter_config, state)
   if not bufnr then
-    notify("Could not open Neovim henchman terminal", vim.log.levels.ERROR)
     return
   end
 
@@ -131,8 +96,12 @@ function M.send(adapter_config, message, send_opts)
   end
 
   local function send_payload()
-    if valid_terminal(bufnr) then
-      vim.api.nvim_chan_send(vim.b[bufnr].terminal_job_id, terminal_payload(message))
+    if state.target ~= bufnr then
+      return
+    end
+    local job = terminal_job(bufnr)
+    if job then
+      vim.api.nvim_chan_send(job, terminal_payload(message))
       if send_opts.focus then
         focus_terminal(bufnr)
       end
@@ -158,9 +127,10 @@ function M.new(adapter_opts)
     command = adapter_opts.command,
     initial_send_delay_ms = adapter_opts.initial_send_delay_ms or 100,
   }
+  local state = {}
   return {
-    open = function(open_opts) return M.open(adapter_config, open_opts) end,
-    send = function(message, send_opts) return M.send(adapter_config, message, send_opts) end,
+    open = function(open_opts) return open(adapter_config, state, open_opts) end,
+    send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
   }
 end
 

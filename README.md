@@ -66,11 +66,27 @@ client.send { focus = true }
 client.send_selection { focus = true }
 ```
 
+## Remembered terminals
+
+Rex, tmux, and Kitty remember terminals Henchman launches under
+`stdpath("state") .. "/henchman"`. The bookmark is scoped to the adapter,
+command, and working directory at client setup. Changing directories later
+doesn't change the target. After Neovim restarts, `open()` or `send()` reuses the
+saved terminal if it can verify that it's still the same target. No terminal
+labels or options are changed.
+
+If the saved terminal is gone, `open()` launches a replacement. `send()` also
+launches a replacement, waits for startup, and sends the prompt there. If the
+backend can't be inspected, Henchman reports the error and leaves the bookmark
+untouched.
+
+The built-in Neovim terminal adapter only remembers its target until Neovim exits.
+
 ## Adapters
 
 ### Kitty
 
-Uses kitty remote control to find or create a dedicated agent window for the current workspace.
+Uses Kitty remote control to launch or reconnect to an agent window.
 
 ```lua
 local client = require("henchman").new {
@@ -93,9 +109,21 @@ local client = require("henchman").new {
 }
 ```
 
+### Rex
+
+Uses Rex terminal blocks in the session containing Neovim's `REX_BLOCK`.
+
+```lua
+local client = require("henchman").new {
+  adapter = require("henchman").adapter.rex {
+    command = { "pi" },
+  },
+}
+```
+
 ### Tmux
 
-Uses a tmux window or pane as the agent terminal for the current workspace.
+Uses a tmux window or pane as the agent terminal.
 
 Requires Neovim to be running inside a tmux session.
 

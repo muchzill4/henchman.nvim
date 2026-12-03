@@ -1,5 +1,5 @@
+local bookmark = require "henchman.bookmark"
 local notify = require "henchman.notify"
-local workspace = require "henchman.workspace"
 
 ---@alias HenchmanTmuxLaunchType 'window'|'pane'
 ---@alias HenchmanTmuxPaneDirection 'horizontal'|'vertical'
@@ -15,6 +15,13 @@ local workspace = require "henchman.workspace"
 ---@field launch_type HenchmanTmuxLaunchType
 ---@field pane_direction HenchmanTmuxPaneDirection
 ---@field initial_send_delay_ms integer
+
+---@class HenchmanTmuxPaneIdentity
+---@field pane_id string
+---@field socket_path string
+---@field server_pid integer
+---@field server_started_at integer
+---@field pane_pid integer
 
 local M = {}
 
@@ -34,47 +41,8 @@ local function tmux_cmd(args)
   return cmd
 end
 
-local function find_pane(current_workspace)
-  local ok, output = system_ok(tmux_cmd {
-    "list-panes",
-    "-a",
-    "-F",
-    "#{pane_id}\t#{@henchman_workspace_id}\t#{@henchman_workspace_cwd}",
-  })
-  if not ok then
-    return nil, output
-  end
-
-  for line in output:gmatch "[^\r\n]+" do
-    local pane_id, workspace_id, workspace_cwd = line:match "^([^\t]+)\t([^\t]*)\t(.*)$"
-    if
-      pane_id
-      and workspace_id == current_workspace.id
-      and workspace_cwd == current_workspace.cwd
-    then
-      return pane_id
-    end
-  end
-end
-
-local function mark_henchman_pane(pane_id, current_workspace)
-  local commands = {
-    { "set-option", "-p", "-t", pane_id, "@henchman_workspace_id", current_workspace.id },
-    { "set-option", "-p", "-t", pane_id, "@henchman_workspace_cwd", current_workspace.cwd },
-    { "select-pane", "-t", pane_id, "-T", current_workspace.title },
-  }
-
-  for _, args in ipairs(commands) do
-    local ok, output = system_ok(tmux_cmd(args))
-    if not ok then
-      return false, output
-    end
-  end
-
-  return true
-end
-
-local function launch_pane(adapter_config, current_workspace, launch_opts)
+local function launch_pane(adapter_config, launch_opts)
+  local cwd = vim.fn.getcwd()
   local args
   if adapter_config.launch_type == "window" then
     args = {
@@ -82,10 +50,8 @@ local function launch_pane(adapter_config, current_workspace, launch_opts)
       "-P",
       "-F",
       "#{pane_id}",
-      "-n",
-      current_workspace.title,
       "-c",
-      current_workspace.cwd,
+      cwd,
     }
   else
     args = {
@@ -95,7 +61,7 @@ local function launch_pane(adapter_config, current_workspace, launch_opts)
       "#{pane_id}",
       adapter_config.pane_direction == "vertical" and "-v" or "-h",
       "-c",
-      current_workspace.cwd,
+      cwd,
     }
   end
 
@@ -110,35 +76,75 @@ local function launch_pane(adapter_config, current_workspace, launch_opts)
     return nil, output
   end
 
-  return vim.trim(output)
+  local id = vim.trim(output)
+  if not id:match "^%%%d+$" then
+    return nil, "no pane ID in response"
+  end
+  return id
 end
 
-local function ensure_pane(adapter_config, launch_opts)
-  launch_opts = launch_opts or {}
-  local current_workspace = workspace.current()
-  local pane_id, find_error = find_pane(current_workspace)
-  if pane_id then
-    return pane_id, false, current_workspace
+---@return HenchmanTmuxPaneIdentity? pane Nil without an error means the pane is absent or dead.
+---@return string? error
+local function probe_pane(id)
+  local ok, output = system_ok(tmux_cmd {
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_id}\t#{pane_dead}\t#{pid}\t#{start_time}\t#{pane_pid}\t#{socket_path}",
+  })
+  if not ok then
+    return nil, output
   end
 
-  if find_error then
-    notify("Could not inspect tmux panes: " .. find_error, vim.log.levels.ERROR)
-    return nil, false, current_workspace
+  for line in output:gmatch "[^\n]+" do
+    local pane, data = line:match "^([^\t]+)\t(.*)$"
+    if pane == id then
+      if data:match "^1\t" then
+        return
+      end
+      local server, started, process, socket = vim.trim(data):match "^0\t(%d+)\t(%d+)\t(%d+)\t(.+)$"
+      if not socket then
+        return nil, "incomplete identity for pane " .. id
+      end
+      return {
+        pane_id = id,
+        socket_path = socket,
+        server_pid = tonumber(server),
+        server_started_at = tonumber(started),
+        pane_pid = tonumber(process),
+      }
+    end
+  end
+end
+
+local function ensure_pane(adapter_config, state, launch_opts)
+  local saved_pane = state.record
+  if saved_pane then
+    local current_pane, err = probe_pane(saved_pane.pane_id)
+    if err then
+      notify("Could not inspect Henchman tmux target: " .. err, vim.log.levels.ERROR)
+      return
+    end
+    if vim.deep_equal(current_pane, saved_pane) then
+      return saved_pane.pane_id, false
+    end
+    state.record = nil
   end
 
-  local launch_error
-  pane_id, launch_error = launch_pane(adapter_config, current_workspace, launch_opts)
-  if not pane_id or pane_id == "" then
-    notify("Could not open tmux henchman pane: " .. tostring(launch_error), vim.log.levels.ERROR)
-    return nil, false, current_workspace
+  local pane_id, launch_err = launch_pane(adapter_config, launch_opts)
+  if not pane_id then
+    notify("Could not launch Henchman in tmux: " .. launch_err, vim.log.levels.ERROR)
+    return
+  end
+  local new_pane, err = probe_pane(pane_id)
+  if not new_pane then
+    notify("Could not verify new tmux target: " .. (err or pane_id), vim.log.levels.ERROR)
+    return
   end
 
-  local marked, mark_error = mark_henchman_pane(pane_id, current_workspace)
-  if not marked then
-    notify("Could not mark tmux henchman pane: " .. mark_error, vim.log.levels.ERROR)
-  end
-
-  return pane_id, true, current_workspace
+  state.record = new_pane
+  bookmark.save(state.path, vim.json.encode(new_pane))
+  return pane_id, true
 end
 
 local function focus_pane(pane_id)
@@ -150,9 +156,9 @@ local function focus_pane(pane_id)
   return system_ok(tmux_cmd { "select-pane", "-t", pane_id })
 end
 
-local function open(adapter_config, open_opts)
+local function open(adapter_config, state, open_opts)
   open_opts = open_opts or {}
-  local pane_id = ensure_pane(adapter_config, open_opts)
+  local pane_id = ensure_pane(adapter_config, state, open_opts)
   if not pane_id then
     return
   end
@@ -165,17 +171,21 @@ local function open(adapter_config, open_opts)
   end
 end
 
-local function send(adapter_config, message, send_opts)
+local function send(adapter_config, state, message, send_opts)
   send_opts = send_opts or {}
   -- Keep the current tmux pane focused until the deferred paste completes.
   local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
-  local pane_id, opened = ensure_pane(adapter_config, launch_opts)
+  local pane_id, opened = ensure_pane(adapter_config, state, launch_opts)
   if not pane_id then
     return
   end
 
+  local record = state.record
   local function send_payload()
-    local buffer_name = "henchman_" .. workspace.current().id
+    if state.record ~= record then
+      return
+    end
+    local buffer_name = "henchman_" .. pane_id:sub(2)
     local loaded, load_output =
       system_ok(tmux_cmd { "load-buffer", "-b", buffer_name, "-" }, message)
     if not loaded then
@@ -260,14 +270,39 @@ local function normalize_adapter_config(adapter_opts)
   return adapter_config
 end
 
+---@param path string
+---@return HenchmanTmuxPaneIdentity? pane
+local function load_bookmark(path)
+  local data = bookmark.load(path)
+  if not data then
+    return
+  end
+
+  local ok, record = pcall(vim.json.decode, data)
+  if
+    ok
+    and type(record) == "table"
+    and type(record.pane_id) == "string"
+    and type(record.socket_path) == "string"
+    and type(record.server_pid) == "number"
+    and type(record.server_started_at) == "number"
+    and type(record.pane_pid) == "number"
+  then
+    return record
+  end
+  notify("Ignoring invalid tmux bookmark: " .. path, vim.log.levels.WARN)
+end
+
 ---@param adapter_opts HenchmanTmuxAdapterOpts
 ---@return HenchmanAdapter
 function M.new(adapter_opts)
   local adapter_config = normalize_adapter_config(adapter_opts)
+  local path = bookmark.path("tmux", adapter_config.command)
+  local state = { path = path, record = load_bookmark(path) }
 
   return {
-    open = function(open_opts) return open(adapter_config, open_opts) end,
-    send = function(message, send_opts) return send(adapter_config, message, send_opts) end,
+    open = function(open_opts) return open(adapter_config, state, open_opts) end,
+    send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
   }
 end
 

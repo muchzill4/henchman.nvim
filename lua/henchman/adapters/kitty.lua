@@ -1,5 +1,5 @@
+local bookmark = require "henchman.bookmark"
 local notify = require "henchman.notify"
-local workspace = require "henchman.workspace"
 
 ---@alias HenchmanKittyLaunchType 'window'|'tab'|'os-window'
 
@@ -12,6 +12,11 @@ local workspace = require "henchman.workspace"
 ---@field command string[]
 ---@field launch_type HenchmanKittyLaunchType
 ---@field initial_send_delay_ms integer
+
+---@class HenchmanKittyWindowIdentity
+---@field window_id string
+---@field kitty_public_key string
+---@field child_pid integer
 
 local M = {}
 
@@ -31,45 +36,41 @@ local function kitty_cmd(args)
   return cmd
 end
 
-local function walk_windows(callback)
-  local ok, output = system_ok(kitty_cmd { "ls" })
+---@return HenchmanKittyWindowIdentity? window Nil without an error means the window is absent.
+---@return string? error
+local function probe_window(id)
+  -- A filtered ls fails when nothing matches. An unfiltered list distinguishes that from a failed request.
+  local ok, output = system_ok(kitty_cmd { "ls", "--all-env-vars" })
   if not ok then
     return nil, output
   end
 
-  local decoded = vim.json.decode(output)
-  for _, os_window in ipairs(decoded or {}) do
+  local decoded, windows = pcall(vim.json.decode, output)
+  if not decoded or not vim.islist(windows) then
+    return nil, "invalid window listing"
+  end
+  for _, os_window in ipairs(windows) do
     for _, tab in ipairs(os_window.tabs or {}) do
       for _, window in ipairs(tab.windows or {}) do
-        local result = callback(window)
-        if result ~= nil then
-          return result
+        if tostring(window.id) == id then
+          -- Kitty generates this public key once per server instance and adds it to its children.
+          local key = (window.env or {}).KITTY_PUBLIC_KEY
+          if
+            type(key) == "string"
+            and key ~= ""
+            and type(window.pid) == "number"
+            and window.pid > 0
+          then
+            return { window_id = id, kitty_public_key = key, child_pid = window.pid }
+          end
+          return nil, "incomplete identity for window " .. id
         end
       end
     end
   end
 end
 
-local function find_window(current_workspace)
-  return walk_windows(function(window)
-    local vars = window.user_vars or window.vars or {}
-    if
-      vars.henchman_workspace_id == current_workspace.id
-      and vars.henchman_workspace_cwd == current_workspace.cwd
-    then
-      return window
-    end
-  end)
-end
-
-local function ensure_window(adapter_config, launch_opts)
-  launch_opts = launch_opts or {}
-  local current_workspace = workspace.current()
-  local window = find_window(current_workspace)
-  if window then
-    return window.id, false, current_workspace
-  end
-
+local function launch_window(adapter_config, launch_opts)
   local launch_args = {
     "launch",
     "--type=" .. adapter_config.launch_type,
@@ -77,34 +78,58 @@ local function ensure_window(adapter_config, launch_opts)
   if not launch_opts.focus then
     table.insert(launch_args, "--keep-focus")
   end
-  vim.list_extend(launch_args, {
-    "--title",
-    current_workspace.title,
-    "--var",
-    "henchman_workspace_id=" .. current_workspace.id,
-    "--var",
-    "henchman_workspace_cwd=" .. current_workspace.cwd,
-    "--cwd",
-    current_workspace.cwd,
-  })
+  vim.list_extend(launch_args, { "--cwd", vim.fn.getcwd() })
   vim.list_extend(launch_args, adapter_config.command)
 
   local ok, output = system_ok(kitty_cmd(launch_args))
   if not ok then
-    notify("Could not open kitty henchman window: " .. output, vim.log.levels.ERROR)
-    return nil, false, current_workspace
+    return nil, output
   end
 
-  return tonumber(vim.trim(output)), true, current_workspace
+  local id = vim.trim(output)
+  if not id:match "^%d+$" then
+    return nil, "no window ID in response"
+  end
+  return id
+end
+
+local function ensure_window(adapter_config, state, launch_opts)
+  local saved_window = state.record
+  if saved_window then
+    local current_window, err = probe_window(saved_window.window_id)
+    if err then
+      notify("Could not inspect Henchman Kitty target: " .. err, vim.log.levels.ERROR)
+      return
+    end
+    if vim.deep_equal(current_window, saved_window) then
+      return saved_window.window_id, false
+    end
+    state.record = nil
+  end
+
+  local window_id, launch_err = launch_window(adapter_config, launch_opts)
+  if not window_id then
+    notify("Could not launch Henchman in Kitty: " .. launch_err, vim.log.levels.ERROR)
+    return
+  end
+  local new_window, err = probe_window(window_id)
+  if not new_window then
+    notify("Could not verify new Kitty target: " .. (err or window_id), vim.log.levels.ERROR)
+    return
+  end
+
+  state.record = new_window
+  bookmark.save(state.path, vim.json.encode(new_window))
+  return window_id, true
 end
 
 local function focus_window(id)
   return system_ok(kitty_cmd { "focus-window", "--match", "id:" .. id })
 end
 
-local function open(adapter_config, open_opts)
+local function open(adapter_config, state, open_opts)
   open_opts = open_opts or {}
-  local id = ensure_window(adapter_config, open_opts)
+  local id = ensure_window(adapter_config, state, open_opts)
   if not id then
     return
   end
@@ -117,18 +142,22 @@ local function open(adapter_config, open_opts)
   end
 end
 
-local function send(adapter_config, message, send_opts)
+local function send(adapter_config, state, message, send_opts)
   send_opts = send_opts or {}
   -- When sending to a newly launched kitty window, keep Neovim focused until
   -- after send-text runs. Otherwise kitty can steal focus before the deferred
   -- paste, which is especially noticeable from visual-mode mappings.
   local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
-  local id, opened = ensure_window(adapter_config, launch_opts)
+  local id, opened = ensure_window(adapter_config, state, launch_opts)
   if not id then
     return
   end
 
+  local record = state.record
   local function send_payload()
+    if state.record ~= record then
+      return
+    end
     local sent, output = system_ok(
       kitty_cmd { "send-text", "--match", "id:" .. id, "--stdin" },
       terminal_payload(message)
@@ -177,14 +206,37 @@ local function normalize_adapter_config(adapter_opts)
   return adapter_config
 end
 
+---@param path string
+---@return HenchmanKittyWindowIdentity? window
+local function load_bookmark(path)
+  local data = bookmark.load(path)
+  if not data then
+    return
+  end
+
+  local ok, record = pcall(vim.json.decode, data)
+  if
+    ok
+    and type(record) == "table"
+    and type(record.window_id) == "string"
+    and type(record.kitty_public_key) == "string"
+    and type(record.child_pid) == "number"
+  then
+    return record
+  end
+  notify("Ignoring invalid Kitty bookmark: " .. path, vim.log.levels.WARN)
+end
+
 ---@param adapter_opts HenchmanKittyAdapterOpts
 ---@return HenchmanAdapter
 function M.new(adapter_opts)
   local adapter_config = normalize_adapter_config(adapter_opts)
+  local path = bookmark.path("Kitty", adapter_config.command)
+  local state = { path = path, record = load_bookmark(path) }
 
   return {
-    open = function(open_opts) return open(adapter_config, open_opts) end,
-    send = function(message, send_opts) return send(adapter_config, message, send_opts) end,
+    open = function(open_opts) return open(adapter_config, state, open_opts) end,
+    send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
   }
 end
 
