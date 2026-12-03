@@ -77,4 +77,15 @@ function M.save(path, data)
   end
 end
 
+---@param path string
+---@return boolean cleared
+function M.clear(path)
+  local removed, err, code = uv.fs_unlink(path)
+  if not removed and code ~= "ENOENT" then
+    notify("Could not remove Henchman bookmark: " .. err, vim.log.levels.ERROR)
+    return false
+  end
+  return true
+end
+
 return M

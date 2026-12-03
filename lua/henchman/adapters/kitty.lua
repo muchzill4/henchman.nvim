@@ -36,38 +36,93 @@ local function kitty_cmd(args)
   return cmd
 end
 
----@return HenchmanKittyWindowIdentity? window Nil without an error means the window is absent.
----@return string? error
-local function probe_window(id)
+local function list_windows()
   -- A filtered ls fails when nothing matches. An unfiltered list distinguishes that from a failed request.
   local ok, output = system_ok(kitty_cmd { "ls", "--all-env-vars" })
   if not ok then
     return nil, output
   end
 
-  local decoded, windows = pcall(vim.json.decode, output)
-  if not decoded or not vim.islist(windows) then
+  local decoded, os_windows = pcall(vim.json.decode, output)
+  if not decoded or not vim.islist(os_windows) then
     return nil, "invalid window listing"
   end
-  for _, os_window in ipairs(windows) do
+  local windows = {}
+  for _, os_window in ipairs(os_windows) do
     for _, tab in ipairs(os_window.tabs or {}) do
-      for _, window in ipairs(tab.windows or {}) do
-        if tostring(window.id) == id then
-          -- Kitty generates this public key once per server instance and adds it to its children.
-          local key = (window.env or {}).KITTY_PUBLIC_KEY
-          if
-            type(key) == "string"
-            and key ~= ""
-            and type(window.pid) == "number"
-            and window.pid > 0
-          then
-            return { window_id = id, kitty_public_key = key, child_pid = window.pid }
-          end
-          return nil, "incomplete identity for window " .. id
-        end
-      end
+      vim.list_extend(windows, tab.windows or {})
     end
   end
+  return windows
+end
+
+---@return HenchmanKittyWindowIdentity? window
+local function window_identity(window)
+  -- Kitty generates this public key once per server instance and adds it to its children.
+  local key = (window.env or {}).KITTY_PUBLIC_KEY
+  if type(key) == "string" and key ~= "" and type(window.pid) == "number" and window.pid > 0 then
+    return { window_id = tostring(window.id), kitty_public_key = key, child_pid = window.pid }
+  end
+end
+
+---@return HenchmanKittyWindowIdentity? window Nil without an error means the window is absent.
+---@return string? error
+local function probe_window(id)
+  local windows, err = list_windows()
+  if not windows then
+    return nil, err
+  end
+  for _, window in ipairs(windows) do
+    if tostring(window.id) == id then
+      local identity = window_identity(window)
+      if not identity then
+        return nil, "incomplete identity for window " .. id
+      end
+      return identity
+    end
+  end
+end
+
+local function attach(state)
+  local windows, err = list_windows()
+  if not windows then
+    notify("Could not inspect Kitty windows: " .. err, vim.log.levels.ERROR)
+    return
+  end
+
+  local candidates = {}
+  for _, window in ipairs(windows) do
+    local identity = window_identity(window)
+    if identity and window.is_self ~= true and identity.window_id ~= vim.env.KITTY_WINDOW_ID then
+      local foreground = (window.foreground_processes or {})[1] or {}
+      local cmdline = foreground.cmdline
+      if type(cmdline) ~= "table" or #cmdline == 0 then
+        cmdline = window.cmdline
+      end
+      local cwd = type(foreground.cwd) == "string" and foreground.cwd or window.cwd
+      local label = table.concat({
+        type(cmdline) == "table" and table.concat(cmdline, " ") or "",
+        type(cwd) == "string" and vim.fn.fnamemodify(cwd, ":~") or "",
+        type(window.title) == "string" and window.title or "",
+        identity.window_id,
+      }, " · ")
+      table.insert(candidates, { identity = identity, label = label })
+    end
+  end
+  if #candidates == 0 then
+    notify("No other Kitty windows to attach to", vim.log.levels.WARN)
+    return
+  end
+
+  vim.ui.select(candidates, {
+    prompt = "Attach Henchman to Kitty window",
+    format_item = function(candidate) return candidate.label end,
+  }, function(candidate)
+    if candidate then
+      state.record = candidate.identity
+      bookmark.save(state.path, vim.json.encode(candidate.identity))
+    end
+  end)
 end
 
 local function launch_window(adapter_config, launch_opts)
@@ -237,6 +292,12 @@ function M.new(adapter_opts)
   return {
     open = function(open_opts) return open(adapter_config, state, open_opts) end,
     send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
+    attach = function() attach(state) end,
+    detach = function()
+      if bookmark.clear(state.path) then
+        state.record = nil
+      end
+    end,
   }
 end
 

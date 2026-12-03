@@ -83,38 +83,87 @@ local function launch_pane(adapter_config, launch_opts)
   return id
 end
 
+local pane_format = "#{pane_id}\t#{pane_dead}\t#{pid}\t#{start_time}\t#{pane_pid}\t#{socket_path}"
+local label_separator = "\031"
+
+local function list_panes(format)
+  local ok, output = system_ok(tmux_cmd { "list-panes", "-a", "-F", format })
+  if not ok then
+    return nil, output
+  end
+  return output
+end
+
+---@return HenchmanTmuxPaneIdentity? pane Nil without an error means the pane is dead.
+---@return string? error
+local function pane_identity(id, data)
+  if data:match "^1\t" then
+    return
+  end
+  local server, started, process, socket = vim.trim(data):match "^0\t(%d+)\t(%d+)\t(%d+)\t(.+)$"
+  if not socket then
+    return nil, "incomplete identity for pane " .. id
+  end
+  return {
+    pane_id = id,
+    socket_path = socket,
+    server_pid = tonumber(server),
+    server_started_at = tonumber(started),
+    pane_pid = tonumber(process),
+  }
+end
+
 ---@return HenchmanTmuxPaneIdentity? pane Nil without an error means the pane is absent or dead.
 ---@return string? error
 local function probe_pane(id)
-  local ok, output = system_ok(tmux_cmd {
-    "list-panes",
-    "-a",
-    "-F",
-    "#{pane_id}\t#{pane_dead}\t#{pid}\t#{start_time}\t#{pane_pid}\t#{socket_path}",
-  })
-  if not ok then
-    return nil, output
+  local output, err = list_panes(pane_format)
+  if not output then
+    return nil, err
   end
 
   for line in output:gmatch "[^\n]+" do
     local pane, data = line:match "^([^\t]+)\t(.*)$"
     if pane == id then
-      if data:match "^1\t" then
-        return
-      end
-      local server, started, process, socket = vim.trim(data):match "^0\t(%d+)\t(%d+)\t(%d+)\t(.+)$"
-      if not socket then
-        return nil, "incomplete identity for pane " .. id
-      end
-      return {
-        pane_id = id,
-        socket_path = socket,
-        server_pid = tonumber(server),
-        server_started_at = tonumber(started),
-        pane_pid = tonumber(process),
-      }
+      return pane_identity(pane, data)
     end
   end
+end
+
+local function attach(state)
+  local output, err = list_panes(
+    pane_format
+      .. label_separator
+      .. "#{pane_current_command} · #{pane_current_path} · #{pane_title}"
+  )
+  if not output then
+    notify("Could not inspect tmux panes: " .. err, vim.log.levels.ERROR)
+    return
+  end
+
+  local candidates = {}
+  for line in output:gmatch "[^\n]+" do
+    local id, data, label = line:match("^(%%%d+)\t(.-)" .. label_separator .. "(.*)$")
+    if id and id ~= vim.env.TMUX_PANE then
+      local identity = pane_identity(id, data)
+      if identity then
+        table.insert(candidates, { identity = identity, label = label .. " · " .. id })
+      end
+    end
+  end
+  if #candidates == 0 then
+    notify("No other live tmux panes to attach to", vim.log.levels.WARN)
+    return
+  end
+
+  vim.ui.select(candidates, {
+    prompt = "Attach Henchman to tmux pane",
+    format_item = function(candidate) return candidate.label end,
+  }, function(candidate)
+    if candidate then
+      state.record = candidate.identity
+      bookmark.save(state.path, vim.json.encode(candidate.identity))
+    end
+  end)
 end
 
 local function ensure_pane(adapter_config, state, launch_opts)
@@ -303,6 +352,12 @@ function M.new(adapter_opts)
   return {
     open = function(open_opts) return open(adapter_config, state, open_opts) end,
     send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
+    attach = function() attach(state) end,
+    detach = function()
+      if bookmark.clear(state.path) then
+        state.record = nil
+      end
+    end,
   }
 end
 

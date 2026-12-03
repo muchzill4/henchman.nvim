@@ -12,6 +12,8 @@ local prompt_buffer = require "henchman.prompt_buffer"
 ---@class HenchmanAdapter
 ---@field send fun(message: string, opts?: HenchmanAdapterOpts): any
 ---@field open fun(opts?: HenchmanAdapterOpts): any
+---@field attach? fun()
+---@field detach? fun()
 
 ---@class HenchmanConfig
 ---@field adapter HenchmanAdapter
@@ -19,6 +21,8 @@ local prompt_buffer = require "henchman.prompt_buffer"
 
 ---@class HenchmanInstance
 ---@field open fun(opts?: HenchmanAdapterOpts): any
+---@field attach fun()
+---@field detach fun()
 ---@field send fun(instruction_or_opts?: string|HenchmanSendOpts, send_opts?: HenchmanSendOpts): any
 ---@field send_selection fun(instruction_or_opts?: string|HenchmanSendOpts, send_opts?: HenchmanSendOpts): any
 
@@ -97,6 +101,18 @@ function M.new(henchman_config)
 
   return {
     open = function(open_opts) return adapter.open(open_opts) end,
+    attach = function()
+      if not adapter.attach then
+        return notify("This adapter does not support attach", vim.log.levels.ERROR)
+      end
+      return adapter.attach()
+    end,
+    detach = function()
+      if not adapter.detach then
+        return notify("This adapter does not support detach", vim.log.levels.ERROR)
+      end
+      return adapter.detach()
+    end,
     send = function(instruction_or_opts, send_opts)
       local instruction, opts = normalize_send_args(instruction_or_opts, send_opts)
       return send_payload(with_instruction(context.current_file(), instruction), opts)

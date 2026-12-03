@@ -68,7 +68,7 @@ client.send_selection { focus = true }
 
 ## Remembered terminals
 
-Rex, tmux, and Kitty remember terminals Henchman launches under
+Rex, tmux, and Kitty remember terminals Henchman launches or attaches to under
 `stdpath("state") .. "/henchman"`. The bookmark is scoped to the adapter,
 command, and working directory at client setup. Changing directories later
 doesn't change the target. After Neovim restarts, `open()` or `send()` reuses the
@@ -81,6 +81,23 @@ backend can't be inspected, Henchman reports the error and leaves the bookmark
 untouched.
 
 The built-in Neovim terminal adapter only remembers its target until Neovim exits.
+
+## Attach to an existing terminal
+
+With Rex, tmux, or Kitty, `client.attach()` opens a picker of existing terminals.
+It shows the foreground process when available; the process name is a hint,
+not a guarantee that the harness is running. A fuzzy `vim.ui.select` provider
+such as fzf-lua makes the list searchable.
+
+Selecting a terminal replaces the client's remembered target without sending
+anything or changing the terminal's name. `client.detach()` clears the bookmark
+without closing the terminal. The next `open()` or `send()` launches a new one.
+The Neovim terminal adapter doesn't support these commands.
+
+```lua
+vim.api.nvim_create_user_command("HenchmanAttach", client.attach, {})
+vim.api.nvim_create_user_command("HenchmanDetach", client.detach, {})
+```
 
 ## Adapters
 

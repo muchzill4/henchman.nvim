@@ -36,9 +36,7 @@ local function rex_cmd(session_selector, args)
   return cmd
 end
 
----@return HenchmanRexBlockIdentity? block Nil without an error means the block is absent.
----@return string? error
-local function probe_block(adapter_config, id)
+local function list_blocks(adapter_config)
   local ok, output =
     system_ok(rex_cmd(adapter_config.session_selector, { "block", "list", "--json" }))
   if not ok then
@@ -49,20 +47,101 @@ local function probe_block(adapter_config, id)
   if not decoded or type(listing) ~= "table" or not vim.islist(listing.blocks) then
     return nil, "invalid block listing"
   end
-  for _, block in ipairs(listing.blocks) do
+  return listing.blocks
+end
+
+local function server_instance_id()
+  local ok, output = system_ok { "rex", "whoami", "--json" }
+  if not ok then
+    return nil, output
+  end
+  local parsed, info = pcall(vim.json.decode, output)
+  local instance = parsed and type(info) == "table" and info.instance_id
+  if type(instance) == "string" and instance ~= "" then
+    return instance
+  end
+  return nil, "no Rex server instance ID"
+end
+
+---@return HenchmanRexBlockIdentity? block Nil without an error means the block is absent.
+---@return string? error
+local function probe_block(adapter_config, id)
+  local blocks, err = list_blocks(adapter_config)
+  if not blocks then
+    return nil, err
+  end
+  for _, block in ipairs(blocks) do
     if block.block_id == id then
-      local whoami_ok, whoami = system_ok { "rex", "whoami", "--json" }
-      if not whoami_ok then
-        return nil, whoami
+      local instance, instance_err = server_instance_id()
+      if not instance then
+        return nil, instance_err
       end
-      local parsed, info = pcall(vim.json.decode, whoami)
-      local instance = parsed and type(info) == "table" and info.instance_id
-      if type(instance) == "string" and instance ~= "" then
-        return { block_id = id, server_instance_id = instance }
-      end
-      return nil, "no Rex server instance ID"
+      return { block_id = id, server_instance_id = instance }
     end
   end
+end
+
+local function block_label(adapter_config, block)
+  local args = { "block", "call", "-b", block.block_id, "process" }
+  local ok, output = system_ok(rex_cmd(adapter_config.session_selector, args))
+  local parts = {}
+  if ok then
+    local parsed, info = pcall(vim.json.decode, output)
+    local foreground = parsed and type(info) == "table" and info.foreground
+    if type(foreground) == "table" then
+      if type(foreground.name) == "string" and foreground.name ~= "" then
+        table.insert(parts, foreground.name)
+      end
+      if type(foreground.cwd) == "string" and foreground.cwd ~= "" then
+        table.insert(parts, vim.fn.fnamemodify(foreground.cwd, ":~"))
+      end
+    end
+  end
+  if type(block.label) == "string" and block.label ~= "" then
+    table.insert(parts, block.label)
+  end
+  table.insert(parts, block.block_id)
+  return table.concat(parts, " · ")
+end
+
+local function attach(adapter_config, state)
+  local blocks, err = list_blocks(adapter_config)
+  if not blocks then
+    notify("Could not inspect Rex blocks: " .. err, vim.log.levels.ERROR)
+    return
+  end
+  local instance, instance_err = server_instance_id()
+  if not instance then
+    notify("Could not identify Rex server: " .. instance_err, vim.log.levels.ERROR)
+    return
+  end
+
+  local candidates = {}
+  for _, block in ipairs(blocks) do
+    if
+      block.creator_name == "com.superlogical.terminal"
+      and block.block_id ~= adapter_config.session_selector
+    then
+      table.insert(candidates, {
+        identity = { block_id = block.block_id, server_instance_id = instance },
+        label = block_label(adapter_config, block),
+      })
+    end
+  end
+  if #candidates == 0 then
+    notify("No other Rex terminals to attach to", vim.log.levels.WARN)
+    return
+  end
+
+  vim.ui.select(candidates, {
+    prompt = "Attach Henchman to Rex block",
+    format_item = function(candidate) return candidate.label end,
+  }, function(candidate)
+    if candidate then
+      state.record = candidate.identity
+      bookmark.save(state.path, vim.json.encode(candidate.identity))
+    end
+  end)
 end
 
 local function launch_block(adapter_config, launch_opts)
@@ -253,6 +332,12 @@ function M.new(adapter_opts)
   return {
     open = function(open_opts) return open(adapter_config, state, open_opts) end,
     send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
+    attach = function() attach(adapter_config, state) end,
+    detach = function()
+      if bookmark.clear(state.path) then
+        state.record = nil
+      end
+    end,
   }
 end
 
