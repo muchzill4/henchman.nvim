@@ -18,7 +18,6 @@ local notify = require "henchman.notify"
 
 ---@class HenchmanRexBlockIdentity
 ---@field block_id string
----@field server_instance_id string
 
 local M = {}
 
@@ -42,19 +41,6 @@ local function list_blocks()
   return listing.blocks
 end
 
-local function server_instance_id()
-  local ok, output = system_ok { "rex", "whoami", "--json" }
-  if not ok then
-    return nil, output
-  end
-  local parsed, info = pcall(vim.json.decode, output)
-  local instance = parsed and type(info) == "table" and info.instance_id
-  if type(instance) == "string" and instance ~= "" then
-    return instance
-  end
-  return nil, "no Rex server instance ID"
-end
-
 ---@return HenchmanRexBlockIdentity? block Nil without an error means the block is absent.
 ---@return string? error
 local function probe_block(id)
@@ -64,11 +50,7 @@ local function probe_block(id)
   end
   for _, block in ipairs(blocks) do
     if block.block_id == id then
-      local instance, instance_err = server_instance_id()
-      if not instance then
-        return nil, instance_err
-      end
-      return { block_id = id, server_instance_id = instance }
+      return { block_id = id }
     end
   end
 end
@@ -102,12 +84,6 @@ local function attach(state, target_id)
     notify("Could not inspect Rex blocks: " .. err, vim.log.levels.ERROR)
     return
   end
-  local instance, instance_err = server_instance_id()
-  if not instance then
-    notify("Could not identify Rex server: " .. instance_err, vim.log.levels.ERROR)
-    return
-  end
-
   local function remember(identity)
     state.record = identity
     bookmark.save(state.path, vim.json.encode(identity))
@@ -120,7 +96,7 @@ local function attach(state, target_id)
       and block.block_id ~= nvim_block_id
       and (not target_id or block.block_id == target_id)
     then
-      local identity = { block_id = block.block_id, server_instance_id = instance }
+      local identity = { block_id = block.block_id }
       if target_id then
         return remember(identity)
       end
@@ -188,7 +164,7 @@ local function ensure_block(adapter_config, state, launch_opts)
       notify("Could not inspect Henchman Rex target: " .. err, vim.log.levels.ERROR)
       return
     end
-    if vim.deep_equal(current_block, saved_block) then
+    if current_block then
       return saved_block.block_id, false
     end
     state.record = nil
@@ -301,13 +277,8 @@ local function load_bookmark(path)
   end
 
   local ok, record = pcall(vim.json.decode, data)
-  if
-    ok
-    and type(record) == "table"
-    and type(record.block_id) == "string"
-    and type(record.server_instance_id) == "string"
-  then
-    return record
+  if ok and type(record) == "table" and type(record.block_id) == "string" then
+    return { block_id = record.block_id }
   end
   notify("Ignoring invalid Rex bookmark: " .. path, vim.log.levels.WARN)
 end
