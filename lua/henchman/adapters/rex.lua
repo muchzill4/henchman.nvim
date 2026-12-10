@@ -19,6 +19,10 @@ local notify = require "henchman.notify"
 ---@class HenchmanRexBlockIdentity
 ---@field block_id string
 
+---@alias HenchmanRexTargetResult
+---| { kind: 'reused'|'launched', identity: HenchmanRexBlockIdentity }
+---| { kind: 'inspect_failed'|'launch_failed', error: string }
+
 local M = {}
 
 local function terminal_payload(message) return "\027[200~" .. message .. "\027[201~\r" end
@@ -77,16 +81,12 @@ local function block_label(block)
   return table.concat(parts, " · ")
 end
 
-local function attach(state, target_id)
+local function choose_target(target_id, on_choice)
   local nvim_block_id = vim.env.REX_BLOCK
   local blocks, err = list_blocks()
   if not blocks then
     notify("Could not inspect Rex blocks: " .. err, vim.log.levels.ERROR)
     return
-  end
-  local function remember(identity)
-    state.record = identity
-    bookmark.save(state.path, vim.json.encode(identity))
   end
 
   local candidates = {}
@@ -98,7 +98,7 @@ local function attach(state, target_id)
     then
       local identity = { block_id = block.block_id }
       if target_id then
-        return remember(identity)
+        return on_choice(identity)
       end
       table.insert(candidates, { identity = identity, label = block_label(block) })
     end
@@ -117,7 +117,7 @@ local function attach(state, target_id)
     format_item = function(candidate) return candidate.label end,
   }, function(candidate)
     if candidate then
-      remember(candidate.identity)
+      on_choice(candidate.identity)
     end
   end)
 end
@@ -156,84 +156,50 @@ local function launch_block(adapter_config, launch_opts)
   return nil, "no block_id in response"
 end
 
-local function ensure_block(adapter_config, state, launch_opts)
-  local saved_block = state.record
+---@param adapter_config HenchmanRexAdapterConfig
+---@param saved_block HenchmanRexBlockIdentity?
+---@param launch_opts HenchmanAdapterOpts
+---@return HenchmanRexTargetResult
+local function ensure_block(adapter_config, saved_block, launch_opts)
   if saved_block then
     local current_block, err = probe_block(saved_block.block_id)
     if err then
-      notify("Could not inspect Henchman Rex target: " .. err, vim.log.levels.ERROR)
-      return
+      return { kind = "inspect_failed", error = "Could not inspect Henchman Rex target: " .. err }
     end
     if current_block then
-      return saved_block.block_id, false
+      return { kind = "reused", identity = saved_block }
     end
-    state.record = nil
   end
 
   local block_id, launch_err = launch_block(adapter_config, launch_opts)
   if not block_id then
-    notify("Could not launch Henchman in Rex: " .. launch_err, vim.log.levels.ERROR)
-    return
+    return { kind = "launch_failed", error = "Could not launch Henchman in Rex: " .. launch_err }
   end
   local new_block, err = probe_block(block_id)
   if not new_block then
-    notify("Could not verify new Rex target: " .. (err or block_id), vim.log.levels.ERROR)
-    return
+    return {
+      kind = "launch_failed",
+      error = "Could not verify new Rex target: " .. (err or block_id),
+    }
   end
 
-  state.record = new_block
-  bookmark.save(state.path, vim.json.encode(new_block))
-  return block_id, true
+  return { kind = "launched", identity = new_block }
 end
 
 local function focus_block(block_id) return system_ok { "rex", "block", "focus", block_id } end
 
-local function open(adapter_config, state, open_opts)
-  open_opts = open_opts or {}
-  local block_id = ensure_block(adapter_config, state, open_opts)
-  if not block_id then
+local function send_payload(block_id, message, send_opts)
+  local sent, output = system_ok({ "rex", "send", "-b", block_id }, terminal_payload(message))
+  if not sent then
+    notify("Could not send to rex henchman block: " .. output, vim.log.levels.ERROR)
     return
   end
 
-  if open_opts.focus ~= false then
-    local focused, output = focus_block(block_id)
+  if send_opts.focus then
+    local focused, focus_output = focus_block(block_id)
     if not focused then
-      notify("Could not focus rex henchman block: " .. output, vim.log.levels.ERROR)
+      notify("Could not focus rex henchman block: " .. focus_output, vim.log.levels.ERROR)
     end
-  end
-end
-
-local function send(adapter_config, state, message, send_opts)
-  send_opts = send_opts or {}
-  local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
-  local block_id, opened = ensure_block(adapter_config, state, launch_opts)
-  if not block_id then
-    return
-  end
-
-  local record = state.record
-  local function send_payload()
-    if state.record ~= record then
-      return
-    end
-    local sent, output = system_ok({ "rex", "send", "-b", block_id }, terminal_payload(message))
-    if not sent then
-      notify("Could not send to rex henchman block: " .. output, vim.log.levels.ERROR)
-      return
-    end
-
-    if send_opts.focus then
-      local focused, focus_output = focus_block(block_id)
-      if not focused then
-        notify("Could not focus rex henchman block: " .. focus_output, vim.log.levels.ERROR)
-      end
-    end
-  end
-
-  if opened then
-    vim.defer_fn(send_payload, adapter_config.initial_send_delay_ms)
-  else
-    send_payload()
   end
 end
 
@@ -290,11 +256,65 @@ function M.new(adapter_opts)
   local path = bookmark.path("Rex", adapter_config.command)
   local state = { path = path, record = load_bookmark(path) }
 
+  local function remember(identity)
+    state.record = identity
+    bookmark.save(state.path, vim.json.encode(identity))
+  end
+
+  ---@param result HenchmanRexTargetResult
+  ---@return HenchmanRexBlockIdentity?
+  local function apply_target_result(result)
+    if result.kind == "reused" then
+      return result.identity
+    end
+    if result.kind == "launched" then
+      remember(result.identity)
+      return result.identity
+    end
+    if result.kind == "launch_failed" then
+      state.record = nil
+    end
+    notify(result.error, vim.log.levels.ERROR)
+  end
+
   return {
-    open = function(open_opts) return open(adapter_config, state, open_opts) end,
-    send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
+    open = function(open_opts)
+      open_opts = open_opts or {}
+      local identity = apply_target_result(ensure_block(adapter_config, state.record, open_opts))
+      if not identity then
+        return
+      end
+
+      if open_opts.focus ~= false then
+        local focused, output = focus_block(identity.block_id)
+        if not focused then
+          notify("Could not focus rex henchman block: " .. output, vim.log.levels.ERROR)
+        end
+      end
+    end,
+    send = function(message, send_opts)
+      send_opts = send_opts or {}
+      local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
+      local result = ensure_block(adapter_config, state.record, launch_opts)
+      local identity = apply_target_result(result)
+      if not identity then
+        return
+      end
+
+      local function deliver()
+        if state.record == identity then
+          send_payload(identity.block_id, message, send_opts)
+        end
+      end
+
+      if result.kind == "launched" then
+        vim.defer_fn(deliver, adapter_config.initial_send_delay_ms)
+      else
+        deliver()
+      end
+    end,
     has_target = function() return state.record ~= nil end,
-    attach = function(target_id) attach(state, target_id) end,
+    attach = function(target_id) choose_target(target_id, remember) end,
     detach = function()
       if bookmark.clear(state.path) then
         state.record = nil

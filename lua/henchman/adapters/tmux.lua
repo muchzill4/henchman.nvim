@@ -23,6 +23,10 @@ local notify = require "henchman.notify"
 ---@field server_started_at integer
 ---@field pane_pid integer
 
+---@alias HenchmanTmuxTargetResult
+---| { kind: 'reused'|'launched', identity: HenchmanTmuxPaneIdentity }
+---| { kind: 'inspect_failed'|'launch_failed', error: string }
+
 local M = {}
 
 local function command_string(command)
@@ -129,7 +133,7 @@ local function probe_pane(id)
   end
 end
 
-local function attach(state, target_id)
+local function choose_target(target_id, on_choice)
   local output, err = list_panes(
     pane_format
       .. label_separator
@@ -140,11 +144,6 @@ local function attach(state, target_id)
     return
   end
 
-  local function remember(identity)
-    state.record = identity
-    bookmark.save(state.path, vim.json.encode(identity))
-  end
-
   local candidates = {}
   for line in output:gmatch "[^\n]+" do
     local id, data, label = line:match("^(%%%d+)\t(.-)" .. label_separator .. "(.*)$")
@@ -152,7 +151,7 @@ local function attach(state, target_id)
       local identity = pane_identity(id, data)
       if identity then
         if target_id then
-          return remember(identity)
+          return on_choice(identity)
         end
         table.insert(candidates, { identity = identity, label = label .. " · " .. id })
       end
@@ -172,39 +171,39 @@ local function attach(state, target_id)
     format_item = function(candidate) return candidate.label end,
   }, function(candidate)
     if candidate then
-      remember(candidate.identity)
+      on_choice(candidate.identity)
     end
   end)
 end
 
-local function ensure_pane(adapter_config, state, launch_opts)
-  local saved_pane = state.record
+---@param adapter_config HenchmanTmuxAdapterConfig
+---@param saved_pane HenchmanTmuxPaneIdentity?
+---@param launch_opts HenchmanAdapterOpts
+---@return HenchmanTmuxTargetResult
+local function ensure_pane(adapter_config, saved_pane, launch_opts)
   if saved_pane then
     local current_pane, err = probe_pane(saved_pane.pane_id)
     if err then
-      notify("Could not inspect Henchman tmux target: " .. err, vim.log.levels.ERROR)
-      return
+      return { kind = "inspect_failed", error = "Could not inspect Henchman tmux target: " .. err }
     end
     if vim.deep_equal(current_pane, saved_pane) then
-      return saved_pane.pane_id, false
+      return { kind = "reused", identity = saved_pane }
     end
-    state.record = nil
   end
 
   local pane_id, launch_err = launch_pane(adapter_config, launch_opts)
   if not pane_id then
-    notify("Could not launch Henchman in tmux: " .. launch_err, vim.log.levels.ERROR)
-    return
+    return { kind = "launch_failed", error = "Could not launch Henchman in tmux: " .. launch_err }
   end
   local new_pane, err = probe_pane(pane_id)
   if not new_pane then
-    notify("Could not verify new tmux target: " .. (err or pane_id), vim.log.levels.ERROR)
-    return
+    return {
+      kind = "launch_failed",
+      error = "Could not verify new tmux target: " .. (err or pane_id),
+    }
   end
 
-  state.record = new_pane
-  bookmark.save(state.path, vim.json.encode(new_pane))
-  return pane_id, true
+  return { kind = "launched", identity = new_pane }
 end
 
 local function focus_pane(pane_id)
@@ -216,84 +215,48 @@ local function focus_pane(pane_id)
   return system_ok(tmux_cmd { "select-pane", "-t", pane_id })
 end
 
-local function open(adapter_config, state, open_opts)
-  open_opts = open_opts or {}
-  local pane_id = ensure_pane(adapter_config, state, open_opts)
-  if not pane_id then
+local function send_payload(pane_id, message, send_opts)
+  local buffer_name = "henchman_" .. pane_id:sub(2)
+  local loaded, load_output = system_ok(tmux_cmd { "load-buffer", "-b", buffer_name, "-" }, message)
+  if not loaded then
+    notify("Could not load tmux paste buffer: " .. load_output, vim.log.levels.ERROR)
     return
   end
 
-  if open_opts.focus ~= false then
-    local focused, output = focus_pane(pane_id)
+  local pasted, paste_output = system_ok(tmux_cmd {
+    "paste-buffer",
+    "-d", -- Delete the buffer after pasting
+    "-p", -- Add paste markers when the target enables bracketed paste
+    "-r", -- Preserve line feeds instead of replacing them with carriage returns
+    "-b",
+    buffer_name,
+    "-t",
+    pane_id,
+  })
+  if not pasted then
+    notify("Could not send to tmux henchman pane: " .. paste_output, vim.log.levels.ERROR)
+    return
+  end
+
+  -- Let tmux add bracketed-paste markers, then submit after the paste.
+  -- Supplying markers in the buffer does not work on tmux 3.7+, where
+  -- paste-buffer sanitizes control characters by default.
+  local submitted, submit_output = system_ok(tmux_cmd {
+    "send-keys",
+    "-t",
+    pane_id,
+    "Enter",
+  })
+  if not submitted then
+    notify("Could not submit to tmux henchman pane: " .. submit_output, vim.log.levels.ERROR)
+    return
+  end
+
+  if send_opts.focus then
+    local focused, focus_output = focus_pane(pane_id)
     if not focused then
-      notify("Could not focus tmux henchman pane: " .. output, vim.log.levels.ERROR)
+      notify("Could not focus tmux henchman pane: " .. focus_output, vim.log.levels.ERROR)
     end
-  end
-end
-
-local function send(adapter_config, state, message, send_opts)
-  send_opts = send_opts or {}
-  -- Keep the current tmux pane focused until the deferred paste completes.
-  local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
-  local pane_id, opened = ensure_pane(adapter_config, state, launch_opts)
-  if not pane_id then
-    return
-  end
-
-  local record = state.record
-  local function send_payload()
-    if state.record ~= record then
-      return
-    end
-    local buffer_name = "henchman_" .. pane_id:sub(2)
-    local loaded, load_output =
-      system_ok(tmux_cmd { "load-buffer", "-b", buffer_name, "-" }, message)
-    if not loaded then
-      notify("Could not load tmux paste buffer: " .. load_output, vim.log.levels.ERROR)
-      return
-    end
-
-    local pasted, paste_output = system_ok(tmux_cmd {
-      "paste-buffer",
-      "-d", -- Delete the buffer after pasting
-      "-p", -- Add paste markers when the target enables bracketed paste
-      "-r", -- Preserve line feeds instead of replacing them with carriage returns
-      "-b",
-      buffer_name,
-      "-t",
-      pane_id,
-    })
-    if not pasted then
-      notify("Could not send to tmux henchman pane: " .. paste_output, vim.log.levels.ERROR)
-      return
-    end
-
-    -- Let tmux add bracketed-paste markers, then submit after the paste.
-    -- Supplying markers in the buffer does not work on tmux 3.7+, where
-    -- paste-buffer sanitizes control characters by default.
-    local submitted, submit_output = system_ok(tmux_cmd {
-      "send-keys",
-      "-t",
-      pane_id,
-      "Enter",
-    })
-    if not submitted then
-      notify("Could not submit to tmux henchman pane: " .. submit_output, vim.log.levels.ERROR)
-      return
-    end
-
-    if send_opts.focus then
-      local focused, focus_output = focus_pane(pane_id)
-      if not focused then
-        notify("Could not focus tmux henchman pane: " .. focus_output, vim.log.levels.ERROR)
-      end
-    end
-  end
-
-  if opened then
-    vim.defer_fn(send_payload, adapter_config.initial_send_delay_ms)
-  else
-    send_payload()
   end
 end
 
@@ -360,11 +323,66 @@ function M.new(adapter_opts)
   local path = bookmark.path("tmux", adapter_config.command)
   local state = { path = path, record = load_bookmark(path) }
 
+  local function remember(identity)
+    state.record = identity
+    bookmark.save(state.path, vim.json.encode(identity))
+  end
+
+  ---@param result HenchmanTmuxTargetResult
+  ---@return HenchmanTmuxPaneIdentity?
+  local function apply_target_result(result)
+    if result.kind == "reused" then
+      return result.identity
+    end
+    if result.kind == "launched" then
+      remember(result.identity)
+      return result.identity
+    end
+    if result.kind == "launch_failed" then
+      state.record = nil
+    end
+    notify(result.error, vim.log.levels.ERROR)
+  end
+
   return {
-    open = function(open_opts) return open(adapter_config, state, open_opts) end,
-    send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
+    open = function(open_opts)
+      open_opts = open_opts or {}
+      local identity = apply_target_result(ensure_pane(adapter_config, state.record, open_opts))
+      if not identity then
+        return
+      end
+
+      if open_opts.focus ~= false then
+        local focused, output = focus_pane(identity.pane_id)
+        if not focused then
+          notify("Could not focus tmux henchman pane: " .. output, vim.log.levels.ERROR)
+        end
+      end
+    end,
+    send = function(message, send_opts)
+      send_opts = send_opts or {}
+      -- Keep the current tmux pane focused until the deferred paste completes.
+      local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
+      local result = ensure_pane(adapter_config, state.record, launch_opts)
+      local identity = apply_target_result(result)
+      if not identity then
+        return
+      end
+
+      local function deliver()
+        if state.record == identity then
+          send_payload(identity.pane_id, message, send_opts)
+        end
+      end
+
+      if result.kind == "launched" then
+        vim.defer_fn(deliver, adapter_config.initial_send_delay_ms)
+      else
+        deliver()
+      end
+    end,
     has_target = function() return state.record ~= nil end,
-    attach = function(target_id) attach(state, target_id) end,
+    attach = function(target_id) choose_target(target_id, remember) end,
     detach = function()
       if bookmark.clear(state.path) then
         state.record = nil

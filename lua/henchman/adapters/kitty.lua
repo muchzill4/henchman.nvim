@@ -18,6 +18,10 @@ local notify = require "henchman.notify"
 ---@field kitty_public_key string
 ---@field child_pid integer
 
+---@alias HenchmanKittyTargetResult
+---| { kind: 'reused'|'launched', identity: HenchmanKittyWindowIdentity }
+---| { kind: 'inspect_failed'|'launch_failed', error: string }
+
 local M = {}
 
 local function terminal_payload(message)
@@ -83,16 +87,11 @@ local function probe_window(id)
   end
 end
 
-local function attach(state, target_id)
+local function choose_target(target_id, on_choice)
   local windows, err = list_windows()
   if not windows then
     notify("Could not inspect Kitty windows: " .. err, vim.log.levels.ERROR)
     return
-  end
-
-  local function remember(identity)
-    state.record = identity
-    bookmark.save(state.path, vim.json.encode(identity))
   end
 
   local candidates = {}
@@ -105,7 +104,7 @@ local function attach(state, target_id)
       and (not target_id or identity.window_id == target_id)
     then
       if target_id then
-        return remember(identity)
+        return on_choice(identity)
       end
       local foreground = (window.foreground_processes or {})[1] or {}
       local cmdline = foreground.cmdline
@@ -136,7 +135,7 @@ local function attach(state, target_id)
     format_item = function(candidate) return candidate.label end,
   }, function(candidate)
     if candidate then
-      remember(candidate.identity)
+      on_choice(candidate.identity)
     end
   end)
 end
@@ -164,92 +163,55 @@ local function launch_window(adapter_config, launch_opts)
   return id
 end
 
-local function ensure_window(adapter_config, state, launch_opts)
-  local saved_window = state.record
+---@param adapter_config HenchmanKittyAdapterConfig
+---@param saved_window HenchmanKittyWindowIdentity?
+---@param launch_opts HenchmanAdapterOpts
+---@return HenchmanKittyTargetResult
+local function ensure_window(adapter_config, saved_window, launch_opts)
   if saved_window then
     local current_window, err = probe_window(saved_window.window_id)
     if err then
-      notify("Could not inspect Henchman Kitty target: " .. err, vim.log.levels.ERROR)
-      return
+      return { kind = "inspect_failed", error = "Could not inspect Henchman Kitty target: " .. err }
     end
     if vim.deep_equal(current_window, saved_window) then
-      return saved_window.window_id, false
+      return { kind = "reused", identity = saved_window }
     end
-    state.record = nil
   end
 
   local window_id, launch_err = launch_window(adapter_config, launch_opts)
   if not window_id then
-    notify("Could not launch Henchman in Kitty: " .. launch_err, vim.log.levels.ERROR)
-    return
+    return { kind = "launch_failed", error = "Could not launch Henchman in Kitty: " .. launch_err }
   end
   local new_window, err = probe_window(window_id)
   if not new_window then
-    notify("Could not verify new Kitty target: " .. (err or window_id), vim.log.levels.ERROR)
-    return
+    return {
+      kind = "launch_failed",
+      error = "Could not verify new Kitty target: " .. (err or window_id),
+    }
   end
 
-  state.record = new_window
-  bookmark.save(state.path, vim.json.encode(new_window))
-  return window_id, true
+  return { kind = "launched", identity = new_window }
 end
 
 local function focus_window(id)
   return system_ok(kitty_cmd { "focus-window", "--match", "id:" .. id })
 end
 
-local function open(adapter_config, state, open_opts)
-  open_opts = open_opts or {}
-  local id = ensure_window(adapter_config, state, open_opts)
-  if not id then
+local function send_payload(id, message, send_opts)
+  local sent, output = system_ok(
+    kitty_cmd { "send-text", "--match", "id:" .. id, "--stdin" },
+    terminal_payload(message)
+  )
+  if not sent then
+    notify("Could not send to kitty henchman window: " .. output, vim.log.levels.ERROR)
     return
   end
 
-  if open_opts.focus ~= false then
+  if send_opts.focus then
     local focused, focus_output = focus_window(id)
     if not focused then
       notify("Could not focus kitty henchman window: " .. focus_output, vim.log.levels.ERROR)
     end
-  end
-end
-
-local function send(adapter_config, state, message, send_opts)
-  send_opts = send_opts or {}
-  -- When sending to a newly launched kitty window, keep Neovim focused until
-  -- after send-text runs. Otherwise kitty can steal focus before the deferred
-  -- paste, which is especially noticeable from visual-mode mappings.
-  local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
-  local id, opened = ensure_window(adapter_config, state, launch_opts)
-  if not id then
-    return
-  end
-
-  local record = state.record
-  local function send_payload()
-    if state.record ~= record then
-      return
-    end
-    local sent, output = system_ok(
-      kitty_cmd { "send-text", "--match", "id:" .. id, "--stdin" },
-      terminal_payload(message)
-    )
-    if not sent then
-      notify("Could not send to kitty henchman window: " .. output, vim.log.levels.ERROR)
-      return
-    end
-
-    if send_opts.focus then
-      local focused, focus_output = focus_window(id)
-      if not focused then
-        notify("Could not focus kitty henchman window: " .. focus_output, vim.log.levels.ERROR)
-      end
-    end
-  end
-
-  if opened then
-    vim.defer_fn(send_payload, adapter_config.initial_send_delay_ms)
-  else
-    send_payload()
   end
 end
 
@@ -305,11 +267,68 @@ function M.new(adapter_opts)
   local path = bookmark.path("Kitty", adapter_config.command)
   local state = { path = path, record = load_bookmark(path) }
 
+  local function remember(identity)
+    state.record = identity
+    bookmark.save(state.path, vim.json.encode(identity))
+  end
+
+  ---@param result HenchmanKittyTargetResult
+  ---@return HenchmanKittyWindowIdentity?
+  local function apply_target_result(result)
+    if result.kind == "reused" then
+      return result.identity
+    end
+    if result.kind == "launched" then
+      remember(result.identity)
+      return result.identity
+    end
+    if result.kind == "launch_failed" then
+      state.record = nil
+    end
+    notify(result.error, vim.log.levels.ERROR)
+  end
+
   return {
-    open = function(open_opts) return open(adapter_config, state, open_opts) end,
-    send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
+    open = function(open_opts)
+      open_opts = open_opts or {}
+      local identity = apply_target_result(ensure_window(adapter_config, state.record, open_opts))
+      if not identity then
+        return
+      end
+
+      if open_opts.focus ~= false then
+        local focused, focus_output = focus_window(identity.window_id)
+        if not focused then
+          notify("Could not focus kitty henchman window: " .. focus_output, vim.log.levels.ERROR)
+        end
+      end
+    end,
+    send = function(message, send_opts)
+      send_opts = send_opts or {}
+      -- When sending to a newly launched kitty window, keep Neovim focused until
+      -- after send-text runs. Otherwise kitty can steal focus before the deferred
+      -- paste, which is especially noticeable from visual-mode mappings.
+      local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
+      local result = ensure_window(adapter_config, state.record, launch_opts)
+      local identity = apply_target_result(result)
+      if not identity then
+        return
+      end
+
+      local function deliver()
+        if state.record == identity then
+          send_payload(identity.window_id, message, send_opts)
+        end
+      end
+
+      if result.kind == "launched" then
+        vim.defer_fn(deliver, adapter_config.initial_send_delay_ms)
+      else
+        deliver()
+      end
+    end,
     has_target = function() return state.record ~= nil end,
-    attach = function(target_id) attach(state, target_id) end,
+    attach = function(target_id) choose_target(target_id, remember) end,
     detach = function()
       if bookmark.clear(state.path) then
         state.record = nil
