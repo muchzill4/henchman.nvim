@@ -1,0 +1,15 @@
+henchman	henchman.txt	/*henchman*
+henchman-adapters	henchman.txt	/*henchman-adapters*
+henchman-api	henchman.txt	/*henchman-api*
+henchman-compose	henchman.txt	/*henchman-compose*
+henchman-setup	henchman.txt	/*henchman-setup*
+henchman-status	henchman.txt	/*henchman-status*
+henchman-targets	henchman.txt	/*henchman-targets*
+henchman.attach()	henchman.txt	/*henchman.attach()*
+henchman.detach()	henchman.txt	/*henchman.detach()*
+henchman.has_target()	henchman.txt	/*henchman.has_target()*
+henchman.new()	henchman.txt	/*henchman.new()*
+henchman.open()	henchman.txt	/*henchman.open()*
+henchman.send()	henchman.txt	/*henchman.send()*
+henchman.send_selection()	henchman.txt	/*henchman.send_selection()*
+henchman.txt	henchman.txt	/*henchman.txt*

@@ -4,6 +4,8 @@ An extension for neovim that lets you delegate code context to terminal-based co
 
 Useful when you want to stay in vim, grab the current file or visual selection, and ship it to a nearby agent prompt without copy/paste gymnastics.
 
+For an in-editor reference, see `:help henchman` after installing.
+
 ## Setup
 
 ### Install
@@ -22,7 +24,6 @@ local henchman = require "henchman"
 local client = henchman.new {
   adapter = henchman.adapter.neovim {
     command = { "pi" },
-    launch_type = "window",
     initial_send_delay_ms = 1500,
   },
 }

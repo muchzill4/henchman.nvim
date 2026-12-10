@@ -1,0 +1,136 @@
+*henchman.txt*   Send code context to terminal-based coding agents
+
+==============================================================================
+HENCHMAN                                                            *henchman*
+
+Henchman sends the current file location or Visual selection to an agent
+running in a terminal. It can send directly or let you edit the prompt first.
+
+  Quick start    |henchman-setup|
+  Client API     |henchman-api|
+  Compose        |henchman-compose|
+  Targets        |henchman-targets|
+  Target status  |henchman-status|
+  Adapters       |henchman-adapters|
+
+==============================================================================
+QUICK START                                                   *henchman-setup*
+
+After installing the plugin, create a client with an adapter. Set `command`
+to the executable and arguments for your agent (this example uses Pi): >lua
+
+    local henchman = require("henchman")
+    local client = henchman.new {
+      adapter = henchman.adapter.neovim { command = { "pi" } },
+    }
+
+    vim.keymap.set("n", "<leader>A", function() client.open() end)
+    vim.keymap.set("n", "<leader>a", function()
+      client.send { compose = true }
+    end)
+    vim.keymap.set("x", "<leader>a", function()
+      client.send_selection { compose = true }
+    end)
+<
+
+==============================================================================
+CLIENT API                                                      *henchman-api*
+
+new({config})                                               *henchman.new()*
+    Create a client. `config.adapter` is required. To change where the
+    compose split opens, set `config.prompt_buffer.split` to an Ex split
+    command. The default is `"botright split"`.
+
+client.open([{opts}])                                       *henchman.open()*
+    Open or reuse the agent terminal without sending a prompt. Focuses the
+    terminal by default; pass `{ focus = false }` to keep editing.
+
+client.send([{instruction} [, {opts}]])                     *henchman.send()*
+    Send the current buffer's file path and cursor line, not the file's
+    contents. An optional instruction is appended to that context.
+
+client.send_selection([{instruction} [, {opts}]])
+                                                   *henchman.send_selection()*
+    Send the Visual selection's text along with its file path and line range.
+    An optional instruction is appended to that context.
+
+Both send methods also accept the options table as the first argument when
+there is no instruction. Use `focus = true` to move to the terminal after
+sending, or `compose = true` to edit the prompt before sending it. >lua
+
+    client.send { focus = true }
+    client.send_selection("Explain this", { compose = true, focus = true })
+<
+
+==============================================================================
+COMPOSE                                                     *henchman-compose*
+
+Pass `compose = true` to open an editable prompt in a split. To add more
+context before sending, switch back to a source buffer and call either send
+method with `compose = true` again. The latest compose call determines the
+target client and whether to focus the terminal after sending.
+
+Use |:write| to submit the prompt and close its buffer. Use |:quit| with `!`
+to discard the prompt without sending it.
+
+==============================================================================
+TARGETS                                                     *henchman-targets*
+
+Kitty, Rex, and tmux remember the last target across Neovim restarts. If the
+remembered target is gone, opening or sending starts a new terminal. The
+Neovim adapter remembers its target only for the current Neovim session.
+
+client.attach([{target_id}])                              *henchman.attach()*
+    Remember an existing terminal without sending a prompt. With no argument,
+    open a picker. To skip it, pass a terminal ID as a string: a Kitty window
+    ID such as `"42"`, a Rex block ID, or a tmux pane ID such as `"%12"`.
+    If the ID is not found, the current target stays unchanged.
+
+client.detach()                                          *henchman.detach()*
+    Forget the target without closing the terminal. The next open or send
+    starts a new terminal unless you attach first.
+
+Attach and detach are supported by Kitty, Rex, and tmux, not by the built-in
+Neovim terminal adapter.
+
+TARGET STATUS                                                *henchman-status*
+
+client.has_target()                                   *henchman.has_target()*
+    Return whether the client has a remembered target. This does not check
+    whether the terminal still exists or an agent is still running.
+
+To display an `[H]` badge in your |'statusline'|, define this callback where
+`client` is in scope: >lua
+
+    function _G.henchman_status()
+      return client.has_target() and "[H] " or ""
+    end
+<
+Insert `%{v:lua.henchman_status()}` where you want the badge in your existing
+statusline format.
+
+==============================================================================
+ADAPTERS                                                   *henchman-adapters*
+
+All built-in adapters take a `command` list and accept
+`initial_send_delay_ms`. The delay applies when sending to a newly launched
+terminal; increase it if the first prompt arrives before the agent is ready.
+
+henchman.adapter.neovim({opts})
+    Open a vertical Neovim terminal split. First-send delay: 100 ms.
+
+henchman.adapter.kitty({opts})
+    Requires Kitty remote control. `launch_type` accepts `"window"` (default),
+    `"tab"`, or `"os-window"`. First-send delay: 500 ms.
+
+henchman.adapter.rex({opts})
+    Run Neovim inside Rex. `launch_type` accepts `"split"` (default) or
+    `"window"`. For splits, `split_direction` accepts `"right"` (default),
+    `"left"`, `"above"`, or `"below"`. First-send delay: 500 ms.
+
+henchman.adapter.tmux({opts})
+    Run Neovim inside tmux. `launch_type` accepts `"window"` (default) or
+    `"pane"`. For panes, `pane_direction` accepts `"horizontal"` (default)
+    or `"vertical"`. First-send delay: 500 ms.
+
+ vim:tw=78:ts=8:noet:ft=help:norl:
