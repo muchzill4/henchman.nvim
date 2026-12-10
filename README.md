@@ -43,7 +43,8 @@ client.send_selection "refactor this"
 
 ## Compose
 
-Compose opens a temporary markdown buffer before sending the prompt. If it is already open, Henchman reuses it and appends the new context after a blank line, so multiple visual selections can be composed into one prompt.
+Compose lets you edit your prompt before sending it. Send another selection
+while Compose is open to add it to the same prompt.
 
 ```lua
 client.send { compose = true }
@@ -68,38 +69,22 @@ client.send_selection { focus = true }
 
 ## Remembered terminals
 
-Rex, tmux, and Kitty remember terminals Henchman launches or attaches to under
-`stdpath("state") .. "/henchman"`. The bookmark is scoped to the adapter,
-command, and working directory at client setup. Changing directories later
-doesn't change the target. After Neovim restarts, `open()` or `send()` reuses the
-saved terminal if it can verify that it's still the same target. No terminal
-labels or options are changed.
+Rex, tmux, and Kitty reuse your last terminal across Neovim restarts. If it's
+gone, `open()` or `send()` starts a new one. Each client uses the working
+directory it was configured in; `:cd` doesn't switch its target.
 
-If the saved terminal is gone, `open()` launches a replacement. `send()` also
-launches a replacement, waits for startup, and sends the prompt there. If the
-backend can't be inspected, Henchman reports the error and leaves the bookmark
-untouched.
-
-The built-in Neovim terminal adapter only remembers its target until Neovim exits.
+The built-in Neovim terminal adapter only remembers its terminal until Neovim exits.
 
 ## Attach to an existing terminal
 
-With Rex, tmux, or Kitty, `client.attach()` opens a picker of existing terminals.
-It shows the foreground process when available; the process name is a hint,
-not a guarantee that the harness is running. A fuzzy `vim.ui.select` provider
-such as fzf-lua makes the list searchable.
-
-To skip the picker, pass the backend's terminal ID as a string:
+With Rex, tmux, or Kitty, `client.attach()` lets you pick an existing terminal
+without sending a prompt. To skip the picker, pass a terminal ID as a string:
 `client.attach("%12")` for a tmux pane, `client.attach("42")` for a Kitty
-window, or `client.attach(block_id)` for a terminal block in the configured
-Rex session. Henchman looks up and saves the full terminal identity, including
-the server instance ID for Rex. If the ID can't be resolved to an eligible
-terminal, the previous target is unchanged.
+window, or `client.attach(block_id)` for a Rex terminal block. If the ID isn't
+found, your current target stays unchanged.
 
-Selecting a terminal replaces the client's remembered target without sending
-anything or changing the terminal's name. `client.detach()` clears the bookmark
-without closing the terminal. The next `open()` or `send()` launches a new one.
-The Neovim terminal adapter doesn't support these commands.
+`client.detach()` forgets the target without closing the terminal. The next
+`open()` or `send()` starts a new terminal.
 
 ```lua
 vim.api.nvim_create_user_command("HenchmanAttach", client.attach, {})
@@ -135,7 +120,7 @@ local client = require("henchman").new {
 
 ### Rex
 
-Uses Rex terminal blocks in the session containing Neovim's `REX_BLOCK`.
+Run Neovim inside Rex to use this adapter.
 
 ```lua
 local client = require("henchman").new {
