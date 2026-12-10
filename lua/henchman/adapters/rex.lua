@@ -104,7 +104,7 @@ local function block_label(adapter_config, block)
   return table.concat(parts, " · ")
 end
 
-local function attach(adapter_config, state)
+local function attach(adapter_config, state, target_id)
   local blocks, err = list_blocks(adapter_config)
   if not blocks then
     notify("Could not inspect Rex blocks: " .. err, vim.log.levels.ERROR)
@@ -116,17 +116,28 @@ local function attach(adapter_config, state)
     return
   end
 
+  local function remember(identity)
+    state.record = identity
+    bookmark.save(state.path, vim.json.encode(identity))
+  end
+
   local candidates = {}
   for _, block in ipairs(blocks) do
     if
       block.creator_name == "com.superlogical.terminal"
       and block.block_id ~= adapter_config.session_selector
+      and (not target_id or block.block_id == target_id)
     then
-      table.insert(candidates, {
-        identity = { block_id = block.block_id, server_instance_id = instance },
-        label = block_label(adapter_config, block),
-      })
+      local identity = { block_id = block.block_id, server_instance_id = instance }
+      if target_id then
+        return remember(identity)
+      end
+      table.insert(candidates, { identity = identity, label = block_label(adapter_config, block) })
     end
+  end
+  if target_id then
+    notify("No attachable Rex terminal with block ID " .. target_id, vim.log.levels.WARN)
+    return
   end
   if #candidates == 0 then
     notify("No other Rex terminals to attach to", vim.log.levels.WARN)
@@ -138,8 +149,7 @@ local function attach(adapter_config, state)
     format_item = function(candidate) return candidate.label end,
   }, function(candidate)
     if candidate then
-      state.record = candidate.identity
-      bookmark.save(state.path, vim.json.encode(candidate.identity))
+      remember(candidate.identity)
     end
   end)
 end
@@ -332,7 +342,7 @@ function M.new(adapter_opts)
   return {
     open = function(open_opts) return open(adapter_config, state, open_opts) end,
     send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
-    attach = function() attach(adapter_config, state) end,
+    attach = function(target_id) attach(adapter_config, state, target_id) end,
     detach = function()
       if bookmark.clear(state.path) then
         state.record = nil

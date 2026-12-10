@@ -12,7 +12,7 @@ local prompt_buffer = require "henchman.prompt_buffer"
 ---@class HenchmanAdapter
 ---@field send fun(message: string, opts?: HenchmanAdapterOpts): any
 ---@field open fun(opts?: HenchmanAdapterOpts): any
----@field attach? fun()
+---@field attach? fun(target_id?: string)
 ---@field detach? fun()
 
 ---@class HenchmanConfig
@@ -21,7 +21,7 @@ local prompt_buffer = require "henchman.prompt_buffer"
 
 ---@class HenchmanInstance
 ---@field open fun(opts?: HenchmanAdapterOpts): any
----@field attach fun()
+---@field attach fun(target_id?: string)
 ---@field detach fun()
 ---@field send fun(instruction_or_opts?: string|HenchmanSendOpts, send_opts?: HenchmanSendOpts): any
 ---@field send_selection fun(instruction_or_opts?: string|HenchmanSendOpts, send_opts?: HenchmanSendOpts): any
@@ -101,11 +101,21 @@ function M.new(henchman_config)
 
   return {
     open = function(open_opts) return adapter.open(open_opts) end,
-    attach = function()
+    attach = function(target_id)
       if not adapter.attach then
         return notify("This adapter does not support attach", vim.log.levels.ERROR)
       end
-      return adapter.attach()
+      -- Preserve the documented zero-argument user command callback.
+      if type(target_id) == "table" and target_id.nargs == "0" and target_id.args == "" then
+        target_id = nil
+      end
+      if target_id == nil then
+        return adapter.attach()
+      end
+      if type(target_id) ~= "string" or target_id == "" then
+        return notify("Henchman target ID must be a non-empty string", vim.log.levels.ERROR)
+      end
+      return adapter.attach(target_id)
     end,
     detach = function()
       if not adapter.detach then

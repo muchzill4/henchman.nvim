@@ -83,17 +83,30 @@ local function probe_window(id)
   end
 end
 
-local function attach(state)
+local function attach(state, target_id)
   local windows, err = list_windows()
   if not windows then
     notify("Could not inspect Kitty windows: " .. err, vim.log.levels.ERROR)
     return
   end
 
+  local function remember(identity)
+    state.record = identity
+    bookmark.save(state.path, vim.json.encode(identity))
+  end
+
   local candidates = {}
   for _, window in ipairs(windows) do
     local identity = window_identity(window)
-    if identity and window.is_self ~= true and identity.window_id ~= vim.env.KITTY_WINDOW_ID then
+    if
+      identity
+      and window.is_self ~= true
+      and identity.window_id ~= vim.env.KITTY_WINDOW_ID
+      and (not target_id or identity.window_id == target_id)
+    then
+      if target_id then
+        return remember(identity)
+      end
       local foreground = (window.foreground_processes or {})[1] or {}
       local cmdline = foreground.cmdline
       if type(cmdline) ~= "table" or #cmdline == 0 then
@@ -109,6 +122,10 @@ local function attach(state)
       table.insert(candidates, { identity = identity, label = label })
     end
   end
+  if target_id then
+    notify("No attachable Kitty window with ID " .. target_id, vim.log.levels.WARN)
+    return
+  end
   if #candidates == 0 then
     notify("No other Kitty windows to attach to", vim.log.levels.WARN)
     return
@@ -119,8 +136,7 @@ local function attach(state)
     format_item = function(candidate) return candidate.label end,
   }, function(candidate)
     if candidate then
-      state.record = candidate.identity
-      bookmark.save(state.path, vim.json.encode(candidate.identity))
+      remember(candidate.identity)
     end
   end)
 end
@@ -292,7 +308,7 @@ function M.new(adapter_opts)
   return {
     open = function(open_opts) return open(adapter_config, state, open_opts) end,
     send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
-    attach = function() attach(state) end,
+    attach = function(target_id) attach(state, target_id) end,
     detach = function()
       if bookmark.clear(state.path) then
         state.record = nil

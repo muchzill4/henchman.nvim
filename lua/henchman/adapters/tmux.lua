@@ -129,7 +129,7 @@ local function probe_pane(id)
   end
 end
 
-local function attach(state)
+local function attach(state, target_id)
   local output, err = list_panes(
     pane_format
       .. label_separator
@@ -140,15 +140,27 @@ local function attach(state)
     return
   end
 
+  local function remember(identity)
+    state.record = identity
+    bookmark.save(state.path, vim.json.encode(identity))
+  end
+
   local candidates = {}
   for line in output:gmatch "[^\n]+" do
     local id, data, label = line:match("^(%%%d+)\t(.-)" .. label_separator .. "(.*)$")
-    if id and id ~= vim.env.TMUX_PANE then
+    if id and id ~= vim.env.TMUX_PANE and (not target_id or id == target_id) then
       local identity = pane_identity(id, data)
       if identity then
+        if target_id then
+          return remember(identity)
+        end
         table.insert(candidates, { identity = identity, label = label .. " · " .. id })
       end
     end
+  end
+  if target_id then
+    notify("No attachable tmux pane with ID " .. target_id, vim.log.levels.WARN)
+    return
   end
   if #candidates == 0 then
     notify("No other live tmux panes to attach to", vim.log.levels.WARN)
@@ -160,8 +172,7 @@ local function attach(state)
     format_item = function(candidate) return candidate.label end,
   }, function(candidate)
     if candidate then
-      state.record = candidate.identity
-      bookmark.save(state.path, vim.json.encode(candidate.identity))
+      remember(candidate.identity)
     end
   end)
 end
@@ -352,7 +363,7 @@ function M.new(adapter_opts)
   return {
     open = function(open_opts) return open(adapter_config, state, open_opts) end,
     send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
-    attach = function() attach(state) end,
+    attach = function(target_id) attach(state, target_id) end,
     detach = function()
       if bookmark.clear(state.path) then
         state.record = nil

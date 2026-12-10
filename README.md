@@ -89,6 +89,13 @@ It shows the foreground process when available; the process name is a hint,
 not a guarantee that the harness is running. A fuzzy `vim.ui.select` provider
 such as fzf-lua makes the list searchable.
 
+To skip the picker, pass the backend's terminal ID as a string:
+`client.attach("%12")` for a tmux pane, `client.attach("42")` for a Kitty
+window, or `client.attach(block_id)` for a terminal block in the configured
+Rex session. Henchman looks up and saves the full terminal identity, including
+the server instance ID for Rex. If the ID can't be resolved to an eligible
+terminal, the previous target is unchanged.
+
 Selecting a terminal replaces the client's remembered target without sending
 anything or changing the terminal's name. `client.detach()` clears the bookmark
 without closing the terminal. The next `open()` or `send()` launches a new one.
