@@ -14,6 +14,7 @@ local prompt_buffer = require "henchman.prompt_buffer"
 ---@field open fun(opts?: HenchmanAdapterOpts): any
 ---@field attach? fun(target_id?: string)
 ---@field detach? fun()
+---@field has_target fun(): boolean
 
 ---@class HenchmanConfig
 ---@field adapter HenchmanAdapter
@@ -23,6 +24,7 @@ local prompt_buffer = require "henchman.prompt_buffer"
 ---@field open fun(opts?: HenchmanAdapterOpts): any
 ---@field attach fun(target_id?: string)
 ---@field detach fun()
+---@field has_target fun(): boolean
 ---@field send fun(instruction_or_opts?: string|HenchmanSendOpts, send_opts?: HenchmanSendOpts): any
 ---@field send_selection fun(instruction_or_opts?: string|HenchmanSendOpts, send_opts?: HenchmanSendOpts): any
 
@@ -123,6 +125,7 @@ function M.new(henchman_config)
       end
       return adapter.detach()
     end,
+    has_target = function() return adapter.has_target() end,
     send = function(instruction_or_opts, send_opts)
       local instruction, opts = normalize_send_args(instruction_or_opts, send_opts)
       return send_payload(with_instruction(context.current_file(), instruction), opts)

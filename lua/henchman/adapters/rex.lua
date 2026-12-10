@@ -342,6 +342,7 @@ function M.new(adapter_opts)
   return {
     open = function(open_opts) return open(adapter_config, state, open_opts) end,
     send = function(message, send_opts) return send(adapter_config, state, message, send_opts) end,
+    has_target = function() return state.record ~= nil end,
     attach = function(target_id) attach(adapter_config, state, target_id) end,
     detach = function()
       if bookmark.clear(state.path) then

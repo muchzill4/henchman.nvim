@@ -75,6 +75,25 @@ directory it was configured in; `:cd` doesn't switch its target.
 
 The built-in Neovim terminal adapter only remembers its terminal until Neovim exits.
 
+## Target status
+
+Use `client.has_target()` to show whether Henchman has a remembered terminal.
+A remembered terminal doesn't mean the agent is still running.
+
+After creating your `client`, add this to your Neovim config to show `[H]`
+just before the cursor position in a default-style statusline:
+
+```lua
+function _G.henchman_status()
+  return client.has_target() and "[H] " or ""
+end
+
+vim.o.statusline = "%<%f %h%w%m%r%=%{v:lua.henchman_status()}%-14.(%l,%c%V%) %P"
+```
+
+If you already customize `'statusline'`, keep your format and insert
+`%{v:lua.henchman_status()}` where you want the badge.
+
 ## Attach to an existing terminal
 
 With Rex, tmux, or Kitty, `client.attach()` lets you pick an existing terminal
