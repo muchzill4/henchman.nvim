@@ -78,8 +78,8 @@ The built-in Neovim terminal adapter only remembers its terminal until Neovim ex
 
 ## Target status
 
-Use `client.has_target()` to show whether Henchman has a remembered terminal.
-A remembered terminal doesn't mean the agent is still running.
+`client.has_target()` reports a verified terminal in Rex, Kitty, and tmux.
+It doesn't check the agent.
 
 After creating your `client`, add this to your Neovim config to show `[H]`
 just before the cursor position in a default-style statusline:

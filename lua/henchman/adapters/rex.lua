@@ -33,17 +33,31 @@ local function system_ok(cmd, input)
   return vim.v.shell_error == 0, output
 end
 
-local function list_blocks()
-  local ok, output = system_ok { "rex", "block", "list", "--json" }
-  if not ok then
-    return nil, output
-  end
+local block_list_cmd = { "rex", "block", "list", "--json" }
 
+local function parse_blocks(output)
   local decoded, listing = pcall(vim.json.decode, output)
   if not decoded or type(listing) ~= "table" or not vim.islist(listing.blocks) then
     return nil, "invalid block listing"
   end
   return listing.blocks
+end
+
+local function list_blocks()
+  local ok, output = system_ok(block_list_cmd)
+  if not ok then
+    return nil, output
+  end
+  return parse_blocks(output)
+end
+
+local function contains_block(blocks, id)
+  for _, block in ipairs(blocks) do
+    if type(block) == "table" and block.block_id == id then
+      return true
+    end
+  end
+  return false
 end
 
 ---@return HenchmanRexBlockIdentity? block Nil without an error means the block is absent.
@@ -53,11 +67,17 @@ local function probe_block(id)
   if not blocks then
     return nil, err
   end
-  for _, block in ipairs(blocks) do
-    if block.block_id == id then
-      return { block_id = id }
-    end
+  if contains_block(blocks, id) then
+    return { block_id = id }
   end
+end
+
+local function prepare_liveness_check(identity)
+  return block_list_cmd,
+    function(stdout)
+      local blocks = parse_blocks(stdout)
+      return blocks ~= nil and contains_block(blocks, identity.block_id)
+    end
 end
 
 local function block_label(block)
@@ -266,6 +286,7 @@ function M.new(adapter_opts)
       return ensure_block(adapter_config, identity, launch_opts)
     end,
     choose_target = choose_target,
+    prepare_liveness_check = prepare_liveness_check,
     focus_target = function(identity) focus_block(identity.block_id) end,
     send_payload = function(identity, message) return send_payload(identity.block_id, message) end,
   }

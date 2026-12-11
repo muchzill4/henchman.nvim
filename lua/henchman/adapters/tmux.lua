@@ -91,8 +91,10 @@ end
 local pane_format = "#{pane_id}\t#{pane_dead}\t#{pid}\t#{start_time}\t#{pane_pid}\t#{socket_path}"
 local label_separator = "\031"
 
+local function pane_list_cmd(format) return tmux_cmd { "list-panes", "-a", "-F", format } end
+
 local function list_panes(format)
-  local ok, output = system_ok(tmux_cmd { "list-panes", "-a", "-F", format })
+  local ok, output = system_ok(pane_list_cmd(format))
   if not ok then
     return nil, output
   end
@@ -120,18 +122,29 @@ end
 
 ---@return HenchmanTmuxPaneIdentity? pane Nil without an error means the pane is absent or dead.
 ---@return string? error
-local function probe_pane(id)
-  local output, err = list_panes(pane_format)
-  if not output then
-    return nil, err
-  end
-
+local function find_pane(output, id)
   for line in output:gmatch "[^\n]+" do
     local pane, data = line:match "^([^\t]+)\t(.*)$"
     if pane == id then
       return pane_identity(pane, data)
     end
   end
+end
+
+local function probe_pane(id)
+  local output, err = list_panes(pane_format)
+  if not output then
+    return nil, err
+  end
+  return find_pane(output, id)
+end
+
+local function prepare_liveness_check(identity)
+  return pane_list_cmd(pane_format),
+    function(stdout)
+      local pane = find_pane(stdout, identity.pane_id)
+      return vim.deep_equal(pane, identity)
+    end
 end
 
 local function choose_target(target_id, on_choice)
@@ -329,6 +342,7 @@ function M.new(adapter_opts)
       return ensure_pane(adapter_config, identity, launch_opts)
     end,
     choose_target = choose_target,
+    prepare_liveness_check = prepare_liveness_check,
     focus_target = function(identity) focus_pane(identity.pane_id) end,
     send_payload = function(identity, message) return send_payload(identity.pane_id, message) end,
   }

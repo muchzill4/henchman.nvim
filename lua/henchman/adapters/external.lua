@@ -7,14 +7,50 @@ local M = {}
 function M.new(spec)
   local bookmark = spec.bookmark
   local current = bookmark.load()
+  local live = false
+  local pending_check
+
+  local function set_live(value)
+    pending_check = nil -- Interactive results supersede background checks.
+    live = value
+  end
+
+  local function refresh()
+    if not current or pending_check then
+      return
+    end
+
+    local cmd, matches = spec.prepare_liveness_check(current)
+    local check = {}
+    pending_check = check
+    local on_exit = vim.schedule_wrap(function(result)
+      if pending_check ~= check then
+        return
+      end
+      if result.code ~= 0 then
+        set_live(false)
+        return
+      end
+      local ok, matched = pcall(matches, result.stdout)
+      set_live(ok and matched)
+    end)
+    if not pcall(vim.system, cmd, { text = true, timeout = 2000 }, on_exit) then
+      set_live(false)
+    end
+  end
+
+  vim.api.nvim_create_autocmd("FocusGained", { callback = refresh })
+  vim.schedule(refresh)
 
   local function remember(identity)
     current = identity
+    set_live(true)
     bookmark.save(identity)
   end
 
   local function apply_target_result(result)
     if result.kind == "reused" then
+      set_live(true)
       return result.identity
     elseif result.kind == "launched" then
       remember(result.identity)
@@ -24,6 +60,7 @@ function M.new(spec)
     if result.kind == "launch_failed" then
       current = nil
     end
+    set_live(false)
     notify(result.error, vim.log.levels.ERROR)
   end
 
@@ -60,11 +97,12 @@ function M.new(spec)
         deliver()
       end
     end,
-    has_target = function() return current ~= nil end,
+    has_target = function() return live end,
     attach = function(id) spec.choose_target(id, remember) end,
     detach = function()
       if bookmark.clear() then
         current = nil
+        set_live(false)
       end
     end,
   }

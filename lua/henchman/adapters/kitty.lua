@@ -41,13 +41,10 @@ local function kitty_cmd(args)
   return cmd
 end
 
-local function list_windows()
-  -- A filtered ls fails when nothing matches. An unfiltered list distinguishes that from a failed request.
-  local ok, output = system_ok(kitty_cmd { "ls", "--all-env-vars" })
-  if not ok then
-    return nil, output
-  end
+-- A filtered ls fails when nothing matches. An unfiltered list distinguishes that from a failed request.
+local window_list_cmd = kitty_cmd { "ls", "--all-env-vars" }
 
+local function parse_windows(output)
   local decoded, os_windows = pcall(vim.json.decode, output)
   if not decoded or not vim.islist(os_windows) then
     return nil, "invalid window listing"
@@ -70,13 +67,17 @@ local function window_identity(window)
   end
 end
 
+local function list_windows()
+  local ok, output = system_ok(window_list_cmd)
+  if not ok then
+    return nil, output
+  end
+  return parse_windows(output)
+end
+
 ---@return HenchmanKittyWindowIdentity? window Nil without an error means the window is absent.
 ---@return string? error
-local function probe_window(id)
-  local windows, err = list_windows()
-  if not windows then
-    return nil, err
-  end
+local function find_window(windows, id)
   for _, window in ipairs(windows) do
     if tostring(window.id) == id then
       local identity = window_identity(window)
@@ -86,6 +87,22 @@ local function probe_window(id)
       return identity
     end
   end
+end
+
+local function probe_window(id)
+  local windows, err = list_windows()
+  if not windows then
+    return nil, err
+  end
+  return find_window(windows, id)
+end
+
+local function prepare_liveness_check(identity)
+  return window_list_cmd,
+    function(stdout)
+      local windows = parse_windows(stdout)
+      return windows ~= nil and vim.deep_equal(find_window(windows, identity.window_id), identity)
+    end
 end
 
 local function choose_target(target_id, on_choice)
@@ -275,6 +292,7 @@ function M.new(adapter_opts)
       return ensure_window(adapter_config, identity, launch_opts)
     end,
     choose_target = choose_target,
+    prepare_liveness_check = prepare_liveness_check,
     focus_target = function(identity) focus_window(identity.window_id) end,
     send_payload = function(identity, message) return send_payload(identity.window_id, message) end,
   }

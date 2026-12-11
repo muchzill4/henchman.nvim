@@ -96,8 +96,8 @@ Neovim terminal adapter.
 TARGET STATUS                                                *henchman-status*
 
 client.has_target()                                   *henchman.has_target()*
-    Return whether the client has a remembered target. This does not check
-    whether the terminal still exists or an agent is still running.
+    Report a verified terminal in Rex, Kitty, and tmux. This does not check
+    the agent.
 
 To display an `[H]` badge in your |'statusline'|, define this callback where
 `client` is in scope: >lua
