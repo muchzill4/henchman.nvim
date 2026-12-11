@@ -1,3 +1,4 @@
+local external = require "henchman.adapters.external"
 local bookmark = require "henchman.bookmark"
 local notify = require "henchman.notify"
 
@@ -194,25 +195,23 @@ local function ensure_window(adapter_config, saved_window, launch_opts)
 end
 
 local function focus_window(id)
-  return system_ok(kitty_cmd { "focus-window", "--match", "id:" .. id })
+  local focused, output = system_ok(kitty_cmd { "focus-window", "--match", "id:" .. id })
+  if not focused then
+    notify("Could not focus kitty henchman window: " .. output, vim.log.levels.ERROR)
+  end
 end
 
-local function send_payload(id, message, send_opts)
+---@return boolean
+local function send_payload(id, message)
   local sent, output = system_ok(
     kitty_cmd { "send-text", "--match", "id:" .. id, "--stdin" },
     terminal_payload(message)
   )
   if not sent then
     notify("Could not send to kitty henchman window: " .. output, vim.log.levels.ERROR)
-    return
+    return false
   end
-
-  if send_opts.focus then
-    local focused, focus_output = focus_window(id)
-    if not focused then
-      notify("Could not focus kitty henchman window: " .. focus_output, vim.log.levels.ERROR)
-    end
-  end
+  return true
 end
 
 ---@param adapter_opts? HenchmanKittyAdapterOpts
@@ -265,75 +264,19 @@ end
 function M.new(adapter_opts)
   local adapter_config = normalize_adapter_config(adapter_opts)
   local path = bookmark.path("Kitty", adapter_config.command)
-  local state = { path = path, record = load_bookmark(path) }
-
-  local function remember(identity)
-    state.record = identity
-    bookmark.save(state.path, vim.json.encode(identity))
-  end
-
-  ---@param result HenchmanKittyTargetResult
-  ---@return HenchmanKittyWindowIdentity?
-  local function apply_target_result(result)
-    if result.kind == "reused" then
-      return result.identity
-    end
-    if result.kind == "launched" then
-      remember(result.identity)
-      return result.identity
-    end
-    if result.kind == "launch_failed" then
-      state.record = nil
-    end
-    notify(result.error, vim.log.levels.ERROR)
-  end
-
-  return {
-    open = function(open_opts)
-      open_opts = open_opts or {}
-      local identity = apply_target_result(ensure_window(adapter_config, state.record, open_opts))
-      if not identity then
-        return
-      end
-
-      if open_opts.focus ~= false then
-        local focused, focus_output = focus_window(identity.window_id)
-        if not focused then
-          notify("Could not focus kitty henchman window: " .. focus_output, vim.log.levels.ERROR)
-        end
-      end
+  return external.new {
+    bookmark = {
+      load = function() return load_bookmark(path) end,
+      save = function(identity) bookmark.save(path, vim.json.encode(identity)) end,
+      clear = function() return bookmark.clear(path) end,
+    },
+    initial_send_delay_ms = adapter_config.initial_send_delay_ms,
+    ensure_target = function(identity, launch_opts)
+      return ensure_window(adapter_config, identity, launch_opts)
     end,
-    send = function(message, send_opts)
-      send_opts = send_opts or {}
-      -- When sending to a newly launched kitty window, keep Neovim focused until
-      -- after send-text runs. Otherwise kitty can steal focus before the deferred
-      -- paste, which is especially noticeable from visual-mode mappings.
-      local launch_opts = vim.tbl_extend("force", send_opts, { focus = false })
-      local result = ensure_window(adapter_config, state.record, launch_opts)
-      local identity = apply_target_result(result)
-      if not identity then
-        return
-      end
-
-      local function deliver()
-        if state.record == identity then
-          send_payload(identity.window_id, message, send_opts)
-        end
-      end
-
-      if result.kind == "launched" then
-        vim.defer_fn(deliver, adapter_config.initial_send_delay_ms)
-      else
-        deliver()
-      end
-    end,
-    has_target = function() return state.record ~= nil end,
-    attach = function(target_id) choose_target(target_id, remember) end,
-    detach = function()
-      if bookmark.clear(state.path) then
-        state.record = nil
-      end
-    end,
+    choose_target = choose_target,
+    focus_target = function(identity) focus_window(identity.window_id) end,
+    send_payload = function(identity, message) return send_payload(identity.window_id, message) end,
   }
 end
 
